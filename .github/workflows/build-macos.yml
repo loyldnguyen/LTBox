@@ -1,0 +1,88 @@
+name: Build macOS only
+
+# Manual macOS build for testing a branch without running the full Rust CI
+# (no Windows/Linux builds, no test matrix). Keep this file on the default
+# branch: GitHub only shows "Run workflow" for workflows found there. The
+# branch to build is picked with the `ref` input, so this file never has to
+# be part of the branch under test.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to build
+        required: true
+        default: i18n/vi
+      arch:
+        description: apple-silicon (M1 and newer, faster) or universal (also Intel Macs)
+        required: true
+        default: apple-silicon
+        type: choice
+        options:
+          - apple-silicon
+          - universal
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-macos-${{ inputs.ref }}-${{ inputs.arch }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: Build LTBox.app (${{ inputs.arch }})
+    runs-on: macos-26
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Install Rust (toolchain pinned by rust-toolchain.toml)
+        run: rustup show
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: build-macos-${{ inputs.arch }}
+          cache-workspace-crates: false
+
+      - name: Build only the Apple Silicon slice
+        # make-app.sh always lipo's both Mac slices; on this throwaway runner,
+        # narrow its target list instead of building Intel too. lipo accepts a
+        # single input, so the bundle step is unchanged.
+        if: inputs.arch == 'apple-silicon'
+        run: |
+          sed -i '' 's/^TARGETS=(.*)$/TARGETS=(aarch64-apple-darwin)/' misc/macos/make-app.sh
+          grep -q '^TARGETS=(aarch64-apple-darwin)$' misc/macos/make-app.sh
+
+      - name: Build LTBox.app
+        run: ./misc/macos/make-app.sh
+
+      - name: Stage artifact
+        id: stage
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          set -euo pipefail
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          tar_name="LTBox-macos_${ARCH}-${short_sha}.tar.gz"
+          mv dist/macos/LTBox-macos-universal.tar.gz "${tar_name}"
+          shasum -a 256 "${tar_name}" | awk '{print $1"  "$2}' > "${tar_name}.sha256"
+          echo "tarball=${tar_name}" >> "${GITHUB_OUTPUT}"
+          echo "name=LTBox-macos_${ARCH}-${short_sha}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.stage.outputs.name }}
+          path: |
+            ${{ steps.stage.outputs.tarball }}
+            ${{ steps.stage.outputs.tarball }}.sha256
+          if-no-files-found: error
+          retention-days: 14
