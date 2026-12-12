@@ -1,6 +1,7 @@
 //! View tree, extracted from `main.rs` into per-domain `impl App` blocks.
 
 mod about;
+mod adb_tools;
 mod advanced;
 mod chrome;
 pub(crate) mod components;

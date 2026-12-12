@@ -70,6 +70,9 @@ impl App {
         if v == View::Settings && !self.cleaning_temp {
             return self.scan_temp_files_task();
         }
+        if v == View::AdbTools {
+            self.refresh_scrcpy_detection();
+        }
         Task::none()
     }
 

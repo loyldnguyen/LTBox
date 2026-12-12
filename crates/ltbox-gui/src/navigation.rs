@@ -12,6 +12,7 @@ pub(crate) enum View {
     Unroot,
     KonaBess,
     Reboot,
+    AdbTools,
     Advanced,
     Settings,
     About,
@@ -27,6 +28,7 @@ impl View {
             Self::Unroot => "nav_unroot",
             Self::KonaBess => "nav_konabess",
             Self::Reboot => "nav_reboot",
+            Self::AdbTools => "nav_adb_tools",
             Self::Advanced => "nav_advanced",
             Self::Settings => "nav_settings",
             Self::About => "nav_about",
@@ -50,6 +52,7 @@ impl View {
             Self::Unroot => icon::nav_unroot(),
             Self::KonaBess => icon::nav_konabess(),
             Self::Reboot => icon::nav_reboot(),
+            Self::AdbTools => icon::reboot_system(),
             Self::Advanced => icon::nav_advanced(),
             Self::Settings => icon::nav_settings(),
             Self::About => icon::nav_about(),
@@ -65,6 +68,7 @@ pub(crate) const NAV_MAIN: &[View] = &[
     View::Unroot,
     View::KonaBess,
     View::Reboot,
+    View::AdbTools,
 ];
 pub(crate) const NAV_TOOLS: &[View] = &[View::Advanced, View::Settings];
 

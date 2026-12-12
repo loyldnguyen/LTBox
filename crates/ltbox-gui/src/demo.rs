@@ -52,6 +52,7 @@ pub(crate) const VALID_SCENES: &[&str] = &[
     "view:konabess",
     "view:konabess-table",
     "view:reboot",
+    "view:adb-tools",
     "view:reboot-wait",
     "view:advanced",
     "view:settings",
@@ -164,6 +165,7 @@ impl Scene {
             "view:konabess" => Some(Self::View(View::KonaBess)),
             "view:konabess-table" => Some(Self::KonaBessTable),
             "view:reboot" => Some(Self::View(View::Reboot)),
+            "view:adb-tools" => Some(Self::View(View::AdbTools)),
             "view:reboot-wait" => Some(Self::RebootWait),
             "view:advanced" => Some(Self::View(View::Advanced)),
             "view:settings" => Some(Self::View(View::Settings)),
@@ -817,6 +819,7 @@ pub(crate) fn blocks_device_action(app: &App, message: &Message) -> bool {
                 | Message::FlashPhys(_)
                 | Message::SimpleFlash(_)
                 | Message::Reboot(_)
+                | Message::AdbTools(_)
                 | Message::ConfirmCloseSoftwareFix
                 | Message::KillAdbServer
                 | Message::InstallDrivers
@@ -903,6 +906,7 @@ mod tests {
             (Scene::parse("view:sysupdate").unwrap(), View::SystemUpdate),
             (Scene::parse("view:konabess").unwrap(), View::KonaBess),
             (Scene::parse("view:reboot").unwrap(), View::Reboot),
+            (Scene::parse("view:adb-tools").unwrap(), View::AdbTools),
             (Scene::parse("view:advanced").unwrap(), View::Advanced),
             (Scene::parse("view:settings").unwrap(), View::Settings),
             (Scene::parse("view:about").unwrap(), View::About),
@@ -944,7 +948,7 @@ mod tests {
                     assert!(app.adv_wizard.action.is_none());
                 }
                 View::Reboot => assert!(app.reboot_confirm_target.is_none()),
-                View::Settings | View::About => {}
+                View::AdbTools | View::Settings | View::About => {}
                 View::Dashboard | View::Flash => unreachable!(),
             }
         }

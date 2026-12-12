@@ -106,6 +106,7 @@ pub(crate) struct App {
     pub(crate) flash: FlashWizard,
     pub(crate) sysupdate: SysUpdateWizard,
     pub(crate) unroot: UnrootWizard,
+    pub(crate) adb_tools: AdbToolsState,
     /// Staged path for the pending advanced action — replayed into the
     /// exec path on Start so no second dialog fires.
     pub(crate) adv_confirm_path: Option<String>,
@@ -361,6 +362,7 @@ impl Default for App {
             flash: FlashWizard::default(),
             sysupdate: SysUpdateWizard::default(),
             unroot: UnrootWizard::default(),
+            adb_tools: AdbToolsState::default(),
             adv_confirm_path: None,
             adv_wizard: AdvWizard::default(),
             konabess: KonaBessWizard::default(),

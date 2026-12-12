@@ -50,6 +50,7 @@ impl App {
                     ));
                     return Task::none();
                 }
+                self.adb_tools.stop_scrcpy_child();
                 self.konabess.cleanup_prepared();
                 self.persist_settings();
                 self.window_id

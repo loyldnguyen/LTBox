@@ -10,6 +10,7 @@ mod device_poll_tests;
 #[cfg(test)]
 mod poll_gate_tests;
 
+mod adb_tools;
 mod advanced;
 mod app_update;
 mod device_poll_gate;
@@ -994,6 +995,7 @@ impl App {
                 }
                 return self.update_reboot(m);
             }
+            Message::AdbTools(m) => return self.update_adb_tools(m),
             Message::InstallDriversDone(result) => return self.install_drivers_done(result),
         }
         Task::none()

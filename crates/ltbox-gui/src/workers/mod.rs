@@ -1,5 +1,6 @@
 //! Off-UI-thread worker functions, one module per operation.
 
+pub(crate) mod adb_tools;
 pub(crate) mod advanced;
 pub(crate) mod edl_transition;
 pub(crate) mod flash;

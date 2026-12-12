@@ -351,6 +351,12 @@ impl FastbootDevice {
         self.command("reboot-fastboot").map(|_| ())
     }
 
+    /// Switch the active A/B boot slot (`set_active:a` or `set_active:b`).
+    pub fn set_active_slot(&mut self, slot: crate::edl::FlashSlot) -> Result<()> {
+        let arg = slot_fastboot_arg(slot);
+        self.command(&format!("set_active:{arg}")).map(|_| ())
+    }
+
     /// Whether this endpoint is fastbootd rather than the bootloader's
     /// own fastboot. Both enumerate identically, so only `is-userspace`
     /// separates them; a bootloader that predates fastbootd does not know
@@ -359,6 +365,13 @@ impl FastbootDevice {
         self.getvar("is-userspace")
             .map(|v| v.trim().eq_ignore_ascii_case("yes"))
             .unwrap_or(false)
+    }
+}
+
+fn slot_fastboot_arg(slot: crate::edl::FlashSlot) -> &'static str {
+    match slot {
+        crate::edl::FlashSlot::A => "a",
+        crate::edl::FlashSlot::B => "b",
     }
 }
 
@@ -1112,5 +1125,11 @@ mod tests {
         };
         apply_getvar_all_line(&mut vars, "current-slot:a");
         assert_eq!(vars.current_slot.as_deref(), Some("_b"));
+    }
+
+    #[test]
+    fn slot_fastboot_arg_matches_ab_slots() {
+        assert_eq!(slot_fastboot_arg(crate::edl::FlashSlot::A), "a");
+        assert_eq!(slot_fastboot_arg(crate::edl::FlashSlot::B), "b");
     }
 }

@@ -152,6 +152,12 @@ pub(super) fn defers_message(app: &App, message: &Message) -> bool {
                         | RebootMsg::RebootTo(_)
                         | RebootMsg::RebootEdlWithLoader(..)
                 )
+                | Message::AdbTools(
+                    AdbToolsMsg::StartScrcpy
+                        | AdbToolsMsg::InstallApks
+                        | AdbToolsMsg::PushFiles
+                        | AdbToolsMsg::SwitchSlot(_)
+                )
                 | Message::Settings(SettingsMsg::SetQcomDriverMode(_))
         ),
     }
@@ -167,6 +173,7 @@ impl App {
             && !self.software_fix.closing
             && !self.operation.direct_update.is_active()
             && self.konabess.prepared.is_none()
+            && !self.adb_tools.scrcpy_running
     }
 
     pub(super) fn finish_device_poll(

@@ -2,11 +2,11 @@
 //! sub-message enums it wraps, dispatched by `App::update`.
 
 use crate::{
-    AdvAction, ConfirmField, DataMode, DevicePollResult, DeviceRegion, DumpPartsScanResult, Family,
-    FirmwareIdentity, FlashPartsScanResult, FlashTarget, GpuCellKey, Language,
-    ManualRollbackEditor, NightlySource, PartsSortColumn, PickerTarget, Provider, RebootTarget,
-    RescueRegion, RollbackSetting, RootMode, SkrootFlavor, SysUpdateAction, ThemeChoice, ThemeSeed,
-    UnrootType, VerChoice, View,
+    AdvAction, AndroidKey, ConfirmField, DataMode, DevicePollResult, DeviceRegion,
+    DumpPartsScanResult, Family, FirmwareIdentity, FlashPartsScanResult, FlashTarget, GpuCellKey,
+    Language, ManualRollbackEditor, NightlySource, PartsSortColumn, PickerTarget, Provider,
+    RebootTarget, RescueRegion, RollbackSetting, RootMode, SkrootFlavor, SysUpdateAction,
+    ThemeChoice, ThemeSeed, UnrootType, VerChoice, View,
 };
 
 #[derive(Debug, Clone)]
@@ -192,6 +192,7 @@ pub(crate) enum Message {
     FlashPhys(FlashPhysMsg),
     SimpleFlash(SimpleFlashMsg),
     Reboot(RebootMsg),
+    AdbTools(AdbToolsMsg),
     DeviceChoice(DeviceChoiceMsg),
     Settings(SettingsMsg),
     /// Window resized — carries the new logical size from
@@ -516,6 +517,37 @@ pub(crate) enum RebootMsg {
     RebootTo(RebootTarget),
     RebootEdlWithLoader(RebootTarget, Option<String>),
     RebootDone,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum AdbToolsMsg {
+    PickScrcpyBinary,
+    ScrcpyBinaryPicked(Option<String>),
+    DownloadScrcpy,
+    DownloadScrcpyDone(Result<String, String>),
+    ToggleTurnScreenOff(bool),
+    ToggleStayAwake(bool),
+    ToggleNoAudio(bool),
+    StartScrcpy,
+    StopScrcpy,
+    ScrcpyExited(Result<(), String>),
+    SendKey(AndroidKey),
+    SendKeyDone(Result<(), String>),
+    PickApks,
+    ApksPicked(Option<Vec<String>>),
+    RemoveApk(usize),
+    ClearApks,
+    InstallApks,
+    InstallApksDone(Result<usize, String>),
+    PickPushFiles,
+    PushFilesPicked(Option<Vec<String>>),
+    RemovePushFile(usize),
+    ClearPushFiles,
+    PushFiles,
+    PushFilesDone(Result<usize, String>),
+    ToggleRebootAfterSwitch(bool),
+    SwitchSlot(ltbox_device::edl::FlashSlot),
+    SwitchSlotDone(Result<ltbox_device::edl::FlashSlot, String>),
 }
 
 #[derive(Debug, Clone)]

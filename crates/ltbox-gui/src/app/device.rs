@@ -133,7 +133,10 @@ impl App {
             return true;
         }
         if self.device.platform_supported == Some(false) {
-            return matches!(view, View::Dashboard | View::SystemUpdate | View::Settings);
+            return matches!(
+                view,
+                View::Dashboard | View::SystemUpdate | View::AdbTools | View::Settings
+            );
         }
         true
     }

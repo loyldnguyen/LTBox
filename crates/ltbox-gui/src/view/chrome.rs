@@ -645,11 +645,15 @@ impl App {
         if self.current_view == View::Reboot {
             return self.view_reboot();
         }
+        if self.current_view == View::AdbTools {
+            return self.view_adb_tools();
+        }
         let inner = match self.current_view {
             View::Dashboard => self.view_dashboard(),
             View::Advanced => self.view_advanced(),
             View::Settings => self.view_settings(),
             View::About => self.view_about(),
+            View::AdbTools => self.view_adb_tools(),
             _ => self.view_placeholder(),
         };
         // Dashboard skips the scrollable wrapper: a `scrollable` gives its child

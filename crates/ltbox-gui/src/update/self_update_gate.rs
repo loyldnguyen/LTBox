@@ -17,6 +17,8 @@ impl App {
         } else if self.konabess.prepared.is_some() {
             // Inspection has ended, but the user still owns a staged EDL workflow.
             self.t("nav_konabess").to_string()
+        } else if self.adb_tools.scrcpy_running {
+            self.t("nav_adb_tools").to_string()
         } else {
             return None;
         };
@@ -70,6 +72,15 @@ pub(super) fn blocks_message(msg: &Message) -> bool {
         Message::FlashParts(m) => !matches!(m, FlashPartsMsg::FlashPartsScanDone(_)),
         Message::DumpParts(m) => !matches!(m, DumpPartsMsg::DumpPartsScanDone(_)),
         Message::Reboot(m) => !matches!(m, RebootMsg::RebootDone),
+        Message::AdbTools(m) => !matches!(
+            m,
+            AdbToolsMsg::ScrcpyExited(_)
+                | AdbToolsMsg::DownloadScrcpyDone(_)
+                | AdbToolsMsg::SendKeyDone(_)
+                | AdbToolsMsg::InstallApksDone(_)
+                | AdbToolsMsg::PushFilesDone(_)
+                | AdbToolsMsg::SwitchSlotDone(_)
+        ),
         Message::Settings(SettingsMsg::CleanupTempFiles | SettingsMsg::SetQcomDriverMode(_))
         | Message::Unroot(_)
         | Message::Sys(_)
