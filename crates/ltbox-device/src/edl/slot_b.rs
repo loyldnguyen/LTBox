@@ -76,8 +76,8 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 fn parse_gpt_utf16_name(entry: &[u8]) -> String {
     let name_bytes = &entry[56..128];
     let mut units = Vec::with_capacity(36);
-    for chunk in name_bytes.chunks_exact(2) {
-        let code = u16::from_le_bytes([chunk[0], chunk[1]]);
+    for &chunk in name_bytes.as_chunks::<2>().0 {
+        let code = u16::from_le_bytes(chunk);
         if code == 0 {
             break;
         }
@@ -214,7 +214,20 @@ fn swap_lp_name_ab(name_field: &mut [u8]) {
     }
 }
 
-fn parse_lp_slot_dims(slot: &[u8]) -> Result<(usize, usize, (u32, u32, u32), (u32, u32, u32))> {
+struct LpTableDesc {
+    offset: u32,
+    count: u32,
+    entry_size: u32,
+}
+
+struct LpSlotDims {
+    header_size: usize,
+    tables_size: usize,
+    partitions: LpTableDesc,
+    groups: LpTableDesc,
+}
+
+fn parse_lp_slot_dims(slot: &[u8]) -> Result<LpSlotDims> {
     if slot.len() < LP_MIN_HEADER_SIZE || read_u32_le(slot, 0)? != LP_METADATA_HEADER_MAGIC {
         return Err(EdlError::Session("invalid LP metadata header magic".into()));
     }
@@ -228,33 +241,41 @@ fn parse_lp_slot_dims(slot: &[u8]) -> Result<(usize, usize, (u32, u32, u32), (u3
             "LP metadata header/table bounds exceed slot size".into(),
         ));
     }
-    let parts = (
-        read_u32_le(slot, 80)?,
-        read_u32_le(slot, 84)?,
-        read_u32_le(slot, 88)?,
-    );
-    let groups = (
-        read_u32_le(slot, 104)?,
-        read_u32_le(slot, 108)?,
-        read_u32_le(slot, 112)?,
-    );
-    Ok((header_size, tables_size, parts, groups))
+    let partitions = LpTableDesc {
+        offset: read_u32_le(slot, 80)?,
+        count: read_u32_le(slot, 84)?,
+        entry_size: read_u32_le(slot, 88)?,
+    };
+    let groups = LpTableDesc {
+        offset: read_u32_le(slot, 104)?,
+        count: read_u32_le(slot, 108)?,
+        entry_size: read_u32_le(slot, 112)?,
+    };
+    Ok(LpSlotDims {
+        header_size,
+        tables_size,
+        partitions,
+        groups,
+    })
 }
 
 fn lp_slot_has_active_b(slot: &[u8]) -> Result<bool> {
     if slot.len() < LP_MIN_HEADER_SIZE || read_u32_le(slot, 0)? != LP_METADATA_HEADER_MAGIC {
         return Ok(false);
     }
-    let (header_size, tables_size, (part_off, part_count, part_sz), _) = parse_lp_slot_dims(slot)?;
-    if (part_sz as usize) < LP_PARTITION_ENTRY_MIN {
+    let dims = parse_lp_slot_dims(slot)?;
+    let part_off = dims.partitions.offset as usize;
+    let part_count = dims.partitions.count as usize;
+    let part_sz = dims.partitions.entry_size as usize;
+    if part_sz < LP_PARTITION_ENTRY_MIN {
         return Ok(false);
     }
-    let tables = &slot[header_size..header_size + tables_size];
-    for i in 0..part_count as usize {
-        let Some(entry_start) = (part_off as usize).checked_add(i * (part_sz as usize)) else {
+    let tables = &slot[dims.header_size..dims.header_size + dims.tables_size];
+    for i in 0..part_count {
+        let Some(entry_start) = part_off.checked_add(i * part_sz) else {
             return Err(EdlError::Session("LP partition offset overflow".into()));
         };
-        let entry_end = entry_start + part_sz as usize;
+        let entry_end = entry_start + part_sz;
         let Some(entry) = tables.get(entry_start..entry_end) else {
             return Err(EdlError::Session("LP partition entry out of bounds".into()));
         };
@@ -267,16 +288,19 @@ fn lp_slot_has_active_b(slot: &[u8]) -> Result<bool> {
 }
 
 fn lp_slot_has_active_a(slot: &[u8]) -> Result<bool> {
-    let (header_size, tables_size, (part_off, part_count, part_sz), _) = parse_lp_slot_dims(slot)?;
-    if (part_sz as usize) < LP_PARTITION_ENTRY_MIN {
+    let dims = parse_lp_slot_dims(slot)?;
+    let part_off = dims.partitions.offset as usize;
+    let part_count = dims.partitions.count as usize;
+    let part_sz = dims.partitions.entry_size as usize;
+    if part_sz < LP_PARTITION_ENTRY_MIN {
         return Ok(false);
     }
-    let tables = &slot[header_size..header_size + tables_size];
-    for i in 0..part_count as usize {
-        let Some(entry_start) = (part_off as usize).checked_add(i * (part_sz as usize)) else {
+    let tables = &slot[dims.header_size..dims.header_size + dims.tables_size];
+    for i in 0..part_count {
+        let Some(entry_start) = part_off.checked_add(i * part_sz) else {
             return Err(EdlError::Session("LP partition offset overflow".into()));
         };
-        let entry_end = entry_start + part_sz as usize;
+        let entry_end = entry_start + part_sz;
         let Some(entry) = tables.get(entry_start..entry_end) else {
             return Err(EdlError::Session("LP partition entry out of bounds".into()));
         };
@@ -335,29 +359,32 @@ pub(super) fn populate_super_slot_b_metadata(buf: &mut [u8]) -> Result<bool> {
     }
 
     let mut cloned = slot0.to_vec();
-    let (
-        header_size,
-        tables_size,
-        (part_off, part_count, part_sz),
-        (group_off, group_count, group_sz),
-    ) = parse_lp_slot_dims(&cloned)?;
-    if (part_sz as usize) < LP_PARTITION_ENTRY_MIN || (group_sz as usize) < LP_GROUP_ENTRY_MIN {
+    let dims = parse_lp_slot_dims(&cloned)?;
+    let header_size = dims.header_size;
+    let tables_size = dims.tables_size;
+    let part_off = dims.partitions.offset as usize;
+    let part_count = dims.partitions.count as usize;
+    let part_sz = dims.partitions.entry_size as usize;
+    let group_off = dims.groups.offset as usize;
+    let group_count = dims.groups.count as usize;
+    let group_sz = dims.groups.entry_size as usize;
+    if part_sz < LP_PARTITION_ENTRY_MIN || group_sz < LP_GROUP_ENTRY_MIN {
         return Err(EdlError::Session("unsupported LP table entry size".into()));
     }
 
     {
         let tables = &mut cloned[header_size..header_size + tables_size];
-        for i in 0..part_count as usize {
-            let entry_start = (part_off as usize) + i * (part_sz as usize);
-            let entry_end = entry_start + part_sz as usize;
+        for i in 0..part_count {
+            let entry_start = part_off + i * part_sz;
+            let entry_end = entry_start + part_sz;
             let entry = tables
                 .get_mut(entry_start..entry_end)
                 .ok_or_else(|| EdlError::Session("LP partition entry out of bounds".into()))?;
             swap_lp_name_ab(&mut entry[0..36]);
         }
-        for i in 0..group_count as usize {
-            let entry_start = (group_off as usize) + i * (group_sz as usize);
-            let entry_end = entry_start + group_sz as usize;
+        for i in 0..group_count {
+            let entry_start = group_off + i * group_sz;
+            let entry_end = entry_start + group_sz;
             let entry = tables
                 .get_mut(entry_start..entry_end)
                 .ok_or_else(|| EdlError::Session("LP group entry out of bounds".into()))?;
@@ -422,8 +449,7 @@ impl EdlSession {
             if primary_header.len() < sector_size {
                 primary_header.resize(sector_size, 0);
             }
-            if primary_header.len() < GPT_MIN_HEADER_SIZE
-                || &primary_header[0..8] != GPT_SIGNATURE
+            if primary_header.len() < GPT_MIN_HEADER_SIZE || &primary_header[0..8] != GPT_SIGNATURE
             {
                 continue;
             }
@@ -457,9 +483,7 @@ impl EdlSession {
 
             let mut backup_cursor = Cursor::new(Vec::<u8>::new());
             qdl::firehose_read_storage(&mut self.dev, &mut backup_cursor, 1, 0, lun, backup_lba)
-                .map_err(|e| {
-                    EdlError::Session(format!("Read backup GPT LUN {lun} failed: {e}"))
-                })?;
+                .map_err(|e| EdlError::Session(format!("Read backup GPT LUN {lun} failed: {e}")))?;
             let mut backup_header = backup_cursor.into_inner();
             if backup_header.len() < sector_size {
                 backup_header.resize(sector_size, 0);
@@ -715,7 +739,10 @@ mod tests {
             assert_eq!(read_u32_le(tables, part_sz + 44).unwrap(), 0);
             let g = 2 * part_sz;
             assert_eq!(cstr_bytes(&tables[g..g + 36]), b"qti_b");
-            assert_eq!(cstr_bytes(&tables[g + group_sz..g + group_sz + 36]), b"qti_a");
+            assert_eq!(
+                cstr_bytes(&tables[g + group_sz..g + group_sz + 36]),
+                b"qti_a"
+            );
 
             let expected_tables_hash = ltbox_core::crypto::sha256_bytes(tables);
             assert_eq!(&slot1[48..80], &expected_tables_hash);

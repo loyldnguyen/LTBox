@@ -1668,11 +1668,7 @@ fn validate_canoe_rawprogram(
                         > 0
             })
         });
-    let target_abl_label = if has_explicit_abl_b {
-        "abl_b"
-    } else {
-        "abl_a"
-    };
+    let target_abl_label = if has_explicit_abl_b { "abl_b" } else { "abl_a" };
     let mut found_abl = false;
     for xml in xmls {
         let content = ltbox_core::xml::read(xml).map_err(|_| invalid())?;

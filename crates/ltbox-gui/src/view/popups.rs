@@ -1557,7 +1557,8 @@ impl App {
                 .into_iter()
                 .map(|erase| {
                     (
-                        self.t(if erase { "common_yes" } else { "common_no" }).to_string(),
+                        self.t(if erase { "common_yes" } else { "common_no" })
+                            .to_string(),
                         cfg.erase_frp == erase,
                         Message::Flash(FlashMsg::FlashConfirmSetEraseFrp(erase)),
                         false,

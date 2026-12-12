@@ -410,7 +410,11 @@ impl App {
                     .t(if cfg.wipe { "common_yes" } else { "common_no" })
                     .to_string();
                 let frp_yn = self
-                    .t(if cfg.erase_frp { "common_yes" } else { "common_no" })
+                    .t(if cfg.erase_frp {
+                        "common_yes"
+                    } else {
+                        "common_no"
+                    })
                     .to_string();
                 let slot_label = match cfg.slot {
                     ltbox_device::edl::FlashSlot::A => "slot_a",

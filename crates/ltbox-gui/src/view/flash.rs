@@ -603,7 +603,9 @@ impl App {
                 .spacing(12.0)
                 .text_size(theme::text_size::BODY_MEDIUM)
                 .style(m3_checkbox_style),
-            Some(Message::Flash(FlashMsg::FlashEraseFrp(!self.flash.erase_frp))),
+            Some(Message::Flash(FlashMsg::FlashEraseFrp(
+                !self.flash.erase_frp,
+            ))),
         );
         let frp_option = container(
             column![
@@ -978,7 +980,11 @@ impl App {
         let data_changed = base.is_some_and(|b| b.wipe != cfg.wipe);
 
         let erase_frp = self
-            .t(if cfg.erase_frp { "common_yes" } else { "common_no" })
+            .t(if cfg.erase_frp {
+                "common_yes"
+            } else {
+                "common_no"
+            })
             .to_string();
         let erase_frp_changed = base.is_some_and(|b| b.erase_frp != cfg.erase_frp);
 

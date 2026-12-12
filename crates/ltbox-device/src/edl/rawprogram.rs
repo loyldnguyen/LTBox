@@ -379,11 +379,15 @@ struct SlotBRemap {
 }
 
 fn strip_slot_a(label: &str) -> Option<&str> {
-    label.strip_suffix("_a").or_else(|| label.strip_suffix("_A"))
+    label
+        .strip_suffix("_a")
+        .or_else(|| label.strip_suffix("_A"))
 }
 
 fn strip_slot_b(label: &str) -> Option<&str> {
-    label.strip_suffix("_b").or_else(|| label.strip_suffix("_B"))
+    label
+        .strip_suffix("_b")
+        .or_else(|| label.strip_suffix("_B"))
 }
 
 impl SlotBRemap {
@@ -417,14 +421,20 @@ impl SlotBRemap {
                     continue;
                 }
                 let lun: u8 = parse_xml_attr(&node, "physical_partition_number", 0u8, &ctx)?;
-                let start_sector = node.attribute("start_sector").unwrap_or("0").trim().to_string();
+                let start_sector = node
+                    .attribute("start_sector")
+                    .unwrap_or("0")
+                    .trim()
+                    .to_string();
                 let base_lower = base.to_ascii_lowercase();
-                out.b_targets.entry(base_lower.clone()).or_insert(SlotTarget {
-                    label: label.to_string(),
-                    lun,
-                    start_sector,
-                    num_sectors,
-                });
+                out.b_targets
+                    .entry(base_lower.clone())
+                    .or_insert(SlotTarget {
+                        label: label.to_string(),
+                        lun,
+                        start_sector,
+                        num_sectors,
+                    });
                 let filename = node.attribute("filename").unwrap_or("").trim();
                 if !filename.is_empty() {
                     out.explicit_b_bases.insert(base_lower);
@@ -848,8 +858,8 @@ impl EdlSession {
                 else {
                     continue;
                 };
-                total = total
-                    .saturating_add(padded_transfer_bytes(write.num_sectors, sector_size)?);
+                total =
+                    total.saturating_add(padded_transfer_bytes(write.num_sectors, sector_size)?);
             }
         }
         Ok(total)
