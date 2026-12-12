@@ -145,6 +145,8 @@ pub(crate) struct WorkflowConfig {
     /// Explicit rollback targets used only by `RollbackMode::Manual`.
     pub(crate) manual_rollback_indices: Option<ManualRollbackIndices>,
     pub(crate) wipe: bool,
+    pub(crate) erase_frp: bool,
+    pub(crate) slot: ltbox_device::edl::FlashSlot,
     pub(crate) country_action: CountryAction,
 }
 

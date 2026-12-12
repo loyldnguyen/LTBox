@@ -107,6 +107,14 @@ impl App {
                 self.flash.data_mode = Some(m);
                 Task::none()
             }
+            FlashMsg::FlashEraseFrp(erase) => {
+                self.flash.erase_frp = erase;
+                Task::none()
+            }
+            FlashMsg::FlashSlot(slot) => {
+                self.flash.slot = Some(slot);
+                Task::none()
+            }
             FlashMsg::FlashNext => {
                 // UI model pre-check, in front of the worker's own. Before any
                 // step change: Confirm advances to Flash before starting. The
@@ -144,8 +152,8 @@ impl App {
                 {
                     return Task::none();
                 }
-                // Data step → build WorkflowConfig; wipe opens country popup.
-                if self.flash.step() == FlashStep::Data {
+                // Slot step → build WorkflowConfig; wipe opens country popup.
+                if self.flash.step() == FlashStep::Slot {
                     self.wf_config = WorkflowConfig {
                         modify_region: self.flash.target == Some(FlashTarget::OtherRegion),
                         device_region: self.flash.device_region,
@@ -156,6 +164,8 @@ impl App {
                         },
                         manual_rollback_indices: None,
                         wipe: self.flash.data_mode == Some(DataMode::Wipe),
+                        erase_frp: self.flash.erase_frp,
+                        slot: self.flash.slot.unwrap_or_default(),
                         country_action: CountryAction::Unset,
                     };
                     self.sync_bootloader_gate();
@@ -399,6 +409,13 @@ impl App {
                 let wipe_yn = self
                     .t(if cfg.wipe { "common_yes" } else { "common_no" })
                     .to_string();
+                let frp_yn = self
+                    .t(if cfg.erase_frp { "common_yes" } else { "common_no" })
+                    .to_string();
+                let slot_label = match cfg.slot {
+                    ltbox_device::edl::FlashSlot::A => "slot_a",
+                    ltbox_device::edl::FlashSlot::B => "slot_b",
+                };
                 self.log_push(format!(
                     "[Flash] {}",
                     tr_args!("live_flash_region_convert", value = region_yn)
@@ -410,6 +427,14 @@ impl App {
                 self.log_push(format!(
                     "[Flash] {}",
                     tr_args!("live_flash_data_wipe", value = wipe_yn)
+                ));
+                self.log_push(format!(
+                    "[Flash] {}",
+                    tr_args!("live_flash_erase_frp", value = frp_yn)
+                ));
+                self.log_push(format!(
+                    "[Flash] {}",
+                    tr_args!("live_flash_slot", slot = slot_label)
                 ));
                 let rb_mode = cfg.modify_rollback.to_mode();
                 // On an EDL start the worker reads the model and rollback floors
@@ -497,6 +522,16 @@ impl App {
                 } else if self.wf_config.country_action.is_skipped() {
                     self.wf_config.country_action = CountryAction::Unset;
                 }
+                Task::none()
+            }
+            FlashMsg::FlashConfirmSetEraseFrp(erase) => {
+                self.wf_config.erase_frp = erase;
+                self.confirm_edit_field = None;
+                Task::none()
+            }
+            FlashMsg::FlashConfirmSetSlot(slot) => {
+                self.wf_config.slot = slot;
+                self.confirm_edit_field = None;
                 Task::none()
             }
             FlashMsg::FlashConfirmSetRegionEdit(on) => {
@@ -1055,13 +1090,14 @@ mod tests {
             RollbackSetting::Off,
         ] {
             let lines = started_lines(setting);
-            // Region / rollback / wipe lines, counted so the check is locale-independent.
+            // Region / rollback / wipe / erase_frp / slot lines, counted so the
+            // check is locale-independent.
             let flash_lines = lines
                 .iter()
                 .filter(|line| line.starts_with("[Flash]"))
                 .count();
             assert_eq!(
-                flash_lines, 3,
+                flash_lines, 5,
                 "{setting:?} never reached the opening log lines: {lines:?}"
             );
         }

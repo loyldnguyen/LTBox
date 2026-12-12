@@ -339,6 +339,7 @@ fn build_testkey_arb_overlays_from_images(
     inst_vbmeta: &std::path::Path,
     chain_descriptors: &[ltbox_patch::avb::ChainPartitionDescriptor],
     rollback_targets: ltbox_patch::rollback::RollbackIndices,
+    slot_suffix: &str,
 ) -> std::result::Result<Vec<ArbOverlay>, String> {
     const KEY: &str = "testkey_rsa4096";
     const ALGO: &str = "SHA256_RSA4096";
@@ -348,13 +349,13 @@ fn build_testkey_arb_overlays_from_images(
             .ok_or_else(|| format!("no hardcoded LUN for {label}"))
     };
     let inst_img = |p: &str| fw_dir.join(format!("{p}.img"));
-    // GPT label for a chained partition: `_a` for A/B, the unsuffixed name for
-    // a `DO_NOT_USE_AB` chain (AVB verifies the unsuffixed partition).
+    // GPT label for a chained partition: target slot for A/B, the unsuffixed
+    // name for a `DO_NOT_USE_AB` chain (AVB verifies the unsuffixed partition).
     let label_of = |c: &ltbox_patch::avb::ChainPartitionDescriptor| -> String {
         if c.do_not_use_ab {
             c.name.clone()
         } else {
-            format!("{}_a", c.name)
+            format!("{}{slot_suffix}", c.name)
         }
     };
 
@@ -428,7 +429,8 @@ fn build_testkey_arb_overlays_from_images(
         ALGO,
     )
     .map_err(|e| format!("rebuild vbmeta: {e}"))?;
-    overlays.push(("vbmeta_a".to_string(), lun_of("vbmeta_a")?, out_vbmeta));
+    let vbmeta_label = format!("vbmeta{slot_suffix}");
+    overlays.push((vbmeta_label.clone(), lun_of(&vbmeta_label)?, out_vbmeta));
     live_tr!(
         "ARB",
         "live_arb_tb323_resigned",
@@ -463,7 +465,7 @@ pub(crate) enum DeviceFloors<'a> {
 /// device). Returns `(overlays, need)`; `need` is true when an automatic downgrade or a
 /// manual index change requires the `_arb` (testkey-root) GBL.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_testkey_arb_overlays(
+pub(crate) fn build_testkey_arb_overlays_for_slot(
     session: &mut ltbox_device::edl::EdlSession,
     fw_dir: &std::path::Path,
     work_dir: &std::path::Path,
@@ -471,6 +473,7 @@ pub(crate) fn build_testkey_arb_overlays(
     manual_targets: Option<ltbox_patch::rollback::RollbackIndices>,
     force_resign: bool,
     vbmeta_base: Option<&std::path::Path>,
+    slot_suffix: &str,
 ) -> std::result::Result<(Vec<ArbOverlay>, bool), String> {
     let lun_of = |label: &str| -> std::result::Result<u8, String> {
         ltbox_core::partition_lun::lun_for_partition(label)
@@ -483,7 +486,7 @@ pub(crate) fn build_testkey_arb_overlays(
     };
 
     // Device-committed per-location indices (boot + vbmeta_system), used as fixed floors
-    // by `build_testkey_arb_overlays_for_floors`. `DeviceFloors::Known` carries values the
+    // by `build_testkey_arb_overlays_for_floors_and_slot`. `DeviceFloors::Known` carries values the
     // caller already read; otherwise read the ACTIVE slot (a first-time user may be on `_b`).
     let (dev_boot_idx, dev_vbs_idx) = match device_floors {
         DeviceFloors::Known(boot, vbs) => (boot, vbs),
@@ -506,17 +509,19 @@ pub(crate) fn build_testkey_arb_overlays(
         }
     };
 
-    build_testkey_arb_overlays_for_floors(
+    build_testkey_arb_overlays_for_floors_and_slot(
         fw_dir,
         work_dir,
         (dev_boot_idx, dev_vbs_idx),
         manual_targets,
         force_resign,
         vbmeta_base,
+        slot_suffix,
     )
 }
 
-/// Pure image-staging entry point shared by the transport wrapper and fixtures.
+/// Pure image-staging entry point for unit tests targeting slot `_a`.
+#[cfg(test)]
 pub(crate) fn build_testkey_arb_overlays_for_floors(
     fw_dir: &std::path::Path,
     work_dir: &std::path::Path,
@@ -524,6 +529,27 @@ pub(crate) fn build_testkey_arb_overlays_for_floors(
     manual_targets: Option<ltbox_patch::rollback::RollbackIndices>,
     force_resign: bool,
     vbmeta_base: Option<&std::path::Path>,
+) -> std::result::Result<(Vec<ArbOverlay>, bool), String> {
+    build_testkey_arb_overlays_for_floors_and_slot(
+        fw_dir,
+        work_dir,
+        device_floors,
+        manual_targets,
+        force_resign,
+        vbmeta_base,
+        "_a",
+    )
+}
+
+/// Pure image-staging entry point shared by the transport wrapper and fixtures.
+pub(crate) fn build_testkey_arb_overlays_for_floors_and_slot(
+    fw_dir: &std::path::Path,
+    work_dir: &std::path::Path,
+    device_floors: (u64, u64),
+    manual_targets: Option<ltbox_patch::rollback::RollbackIndices>,
+    force_resign: bool,
+    vbmeta_base: Option<&std::path::Path>,
+    slot_suffix: &str,
 ) -> std::result::Result<(Vec<ArbOverlay>, bool), String> {
     let idx_of = |path: &std::path::Path| -> std::result::Result<u64, String> {
         Ok(ltbox_patch::avb::extract_image_avb_info(path)
@@ -605,6 +631,7 @@ pub(crate) fn build_testkey_arb_overlays_for_floors(
         &inst_vbmeta,
         &chain_descriptors,
         rollback_targets,
+        slot_suffix,
     )?;
     Ok((overlays, need))
 }

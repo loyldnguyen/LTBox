@@ -51,6 +51,16 @@ pub(crate) fn build_manual_rollback_overlays(
     work_dir: &Path,
     plan: ManualRollbackPlan,
 ) -> Result<Vec<crate::arb_overlay::ArbOverlay>, String> {
+    build_manual_rollback_overlays_for_slot(fw_dir, work_dir, plan, FULL_FLASH_SLOT)
+}
+
+/// Slot-parameterized counterpart to [`build_manual_rollback_overlays`].
+pub(crate) fn build_manual_rollback_overlays_for_slot(
+    fw_dir: &Path,
+    work_dir: &Path,
+    plan: ManualRollbackPlan,
+    slot_suffix: &str,
+) -> Result<Vec<crate::arb_overlay::ArbOverlay>, String> {
     if !plan.changes_indices() {
         return Ok(Vec::new());
     }
@@ -144,7 +154,7 @@ pub(crate) fn build_manual_rollback_overlays(
             path = patched.display(),
             target = target.to_string()
         );
-        overlays.push((format!("{log_name}{}", FULL_FLASH_SLOT), lun, patched));
+        overlays.push((format!("{log_name}{slot_suffix}"), lun, patched));
     }
 
     Ok(overlays)

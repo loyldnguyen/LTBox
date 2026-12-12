@@ -59,6 +59,13 @@ impl DataMode {
     }
 }
 
+pub(crate) fn flash_slot_label_key(slot: ltbox_device::edl::FlashSlot) -> &'static str {
+    match slot {
+        ltbox_device::edl::FlashSlot::A => "flash_slot_a",
+        ltbox_device::edl::FlashSlot::B => "flash_slot_b",
+    }
+}
+
 /// Which Flash-confirm summary row the "hidden dropdown" editor targets.
 /// `Country` is special-cased to reuse the existing country popup; the
 /// rest open the shared `flash_confirm_edit_popup`.
@@ -67,6 +74,8 @@ pub(crate) enum ConfirmField {
     Region,
     Target,
     Data,
+    EraseFrp,
+    Slot,
     RegionEdit,
     Rollback,
     Country,
@@ -77,6 +86,7 @@ pub(crate) enum FlashStep {
     Region,
     Target,
     Data,
+    Slot,
     Folder,
     Bootloader,
     Confirm,
@@ -89,6 +99,7 @@ impl WizardStep for FlashStep {
             Self::Region => "flash_step_region",
             Self::Target => "flash_step_target",
             Self::Data => "flash_step_data",
+            Self::Slot => "flash_step_slot",
             Self::Folder => "flash_step_folder",
             Self::Bootloader => "flash_step_bootloader",
             Self::Confirm => "flash_step_confirm",
@@ -188,6 +199,7 @@ pub(crate) const FLASH_STEPS: &[FlashStep] = &[
     FlashStep::Region,
     FlashStep::Target,
     FlashStep::Data,
+    FlashStep::Slot,
     FlashStep::Folder,
     FlashStep::Confirm,
     FlashStep::Flash,
@@ -197,6 +209,7 @@ const FLASH_STEPS_WITH_BOOTLOADER: &[FlashStep] = &[
     FlashStep::Region,
     FlashStep::Target,
     FlashStep::Data,
+    FlashStep::Slot,
     FlashStep::Folder,
     FlashStep::Bootloader,
     FlashStep::Confirm,
@@ -213,6 +226,8 @@ pub(crate) struct FlashWizard {
     pub(crate) region_auto_unknown: bool,
     pub(crate) target: Option<FlashTarget>,
     pub(crate) data_mode: Option<DataMode>,
+    pub(crate) erase_frp: bool,
+    pub(crate) slot: Option<ltbox_device::edl::FlashSlot>,
     pub(crate) firmware_folder: Option<String>,
     /// Original `boot` / `vbmeta_system` rollback indices read from the
     /// selected firmware. Missing entries retain their reason for display.
@@ -390,6 +405,7 @@ impl Wizard for FlashWizard {
             },
             FlashStep::Target => self.target.is_some(),
             FlashStep::Data => self.data_mode.is_some(),
+            FlashStep::Slot => self.slot.is_some(),
             // Folder picked and, if it ships no loader, a loader provided.
             FlashStep::Folder => {
                 self.firmware_folder.is_some()
@@ -435,6 +451,7 @@ mod flash_tests {
                 FlashStep::Region,
                 FlashStep::Target,
                 FlashStep::Data,
+                FlashStep::Slot,
                 FlashStep::Folder,
                 FlashStep::Confirm,
                 FlashStep::Flash,
@@ -459,6 +476,7 @@ mod flash_tests {
                 FlashStep::Region,
                 FlashStep::Target,
                 FlashStep::Data,
+                FlashStep::Slot,
                 FlashStep::Folder,
                 FlashStep::Bootloader,
                 FlashStep::Confirm,
@@ -750,6 +768,19 @@ mod flash_tests {
             required.bootloader_block_reason(),
             Some("flash_bootloader_hint_efisp_required")
         );
+    }
+
+    #[test]
+    fn slot_step_requires_selection_and_erase_frp_defaults_false() {
+        let mut wizard = FlashWizard::default();
+        assert!(!wizard.erase_frp);
+        assert!(wizard.slot.is_none());
+        wizard.set_step(FlashStep::Slot);
+        assert!(!wizard.can_next());
+        wizard.slot = Some(ltbox_device::edl::FlashSlot::B);
+        assert!(wizard.can_next());
+        wizard.next();
+        assert_eq!(wizard.step(), FlashStep::Folder);
     }
 
     #[test]

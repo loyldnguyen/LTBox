@@ -19,10 +19,45 @@ mod atomic_dump;
 mod firmware_xml;
 mod partition_flash;
 mod rawprogram;
+mod slot_b;
 #[cfg(test)]
 mod test_support;
 pub use firmware_xml::collect_firmware_xmls_for_flash;
 pub use partition_flash::{PartitionFlash, PartitionFlashError, PartitionOperation};
+
+/// Target A/B slot for firmware flashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlashSlot {
+    #[default]
+    A,
+    B,
+}
+
+impl FlashSlot {
+    /// Partition suffix for this slot (`"_a"` or `"_b"`).
+    pub const fn suffix(self) -> &'static str {
+        match self {
+            Self::A => "_a",
+            Self::B => "_b",
+        }
+    }
+
+    /// UFS bootable LUN for this slot (`1` for `xbl_a`, `2` for `xbl_b`).
+    pub const fn bootable_lun(self) -> u8 {
+        match self {
+            Self::A => 1,
+            Self::B => 2,
+        }
+    }
+
+    /// XBL partition label for this slot (`"xbl_a"` or `"xbl_b"`).
+    pub const fn xbl_label(self) -> &'static str {
+        match self {
+            Self::A => "xbl_a",
+            Self::B => "xbl_b",
+        }
+    }
+}
 
 use crate::driver::{QcomDriverMode, qcom_driver_mode};
 use crate::selection::{DeviceMode, UsbCandidate, UsbLocation, UsbSelectionError};
@@ -1670,6 +1705,19 @@ impl EdlSession {
         const XBL_A_LUN: u8 = 1;
         live_tr!("Flash", "live_flash_set_bootable", lun = XBL_A_LUN);
         qdl::firehose_set_bootable(&mut self.dev, XBL_A_LUN)
+            .map_err(|e| EdlError::Session(format!("setbootablestoragedrive failed: {e}")))
+    }
+
+    /// Mark the bootable UFS LUN for `slot` (`1` for `xbl_a`, `2` for `xbl_b`).
+    pub fn set_active_slot(&mut self, slot: FlashSlot) -> Result<()> {
+        let lun = slot.bootable_lun();
+        live_tr!(
+            "Flash",
+            "live_flash_set_bootable_slot",
+            lun = lun,
+            xbl = slot.xbl_label()
+        );
+        qdl::firehose_set_bootable(&mut self.dev, lun)
             .map_err(|e| EdlError::Session(format!("setbootablestoragedrive failed: {e}")))
     }
 }

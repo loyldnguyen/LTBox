@@ -242,6 +242,7 @@ impl App {
             FlashStep::Region => self.flash_region_step(),
             FlashStep::Target => self.flash_target_step(),
             FlashStep::Data => self.flash_data_step(),
+            FlashStep::Slot => self.flash_slot_step(),
             FlashStep::Folder => self.flash_folder_step(),
             FlashStep::Bootloader => self.flash_bootloader_step(),
             FlashStep::Confirm => self.flash_confirm_step(),
@@ -250,7 +251,7 @@ impl App {
         let (step_title, app_bar_subtitle) = self.flash_step_copy();
         let is_selection_step = matches!(
             current_step,
-            FlashStep::Region | FlashStep::Target | FlashStep::Data
+            FlashStep::Region | FlashStep::Target | FlashStep::Data | FlashStep::Slot
         );
         let body = if current_step == FlashStep::Flash || is_selection_step {
             body
@@ -375,6 +376,7 @@ impl App {
             FlashStep::Region => ("flash_region_title", Some("flash_region_subtitle")),
             FlashStep::Target => ("flash_target_title", Some("flash_target_subtitle")),
             FlashStep::Data => ("flash_data_title", Some("flash_data_subtitle")),
+            FlashStep::Slot => ("flash_slot_title", Some("flash_slot_subtitle")),
             FlashStep::Folder => ("flash_folder_title", Some("flash_folder_desc")),
             FlashStep::Bootloader => (
                 "flash_bootloader_title",
@@ -593,6 +595,45 @@ impl App {
                 Some(Message::Flash(FlashMsg::FlashDataMode(DataMode::Wipe))),
                 metrics,
             ));
+        let frp_checkbox = focus_button::actionable(
+            iced::widget::checkbox(self.flash.erase_frp)
+                .label(self.t("flash_erase_frp_label").to_string())
+                .on_toggle(|checked| Message::Flash(FlashMsg::FlashEraseFrp(checked)))
+                .size(20.0)
+                .spacing(12.0)
+                .text_size(theme::text_size::BODY_MEDIUM)
+                .style(m3_checkbox_style),
+            Some(Message::Flash(FlashMsg::FlashEraseFrp(!self.flash.erase_frp))),
+        );
+        let frp_option = container(
+            column![
+                frp_checkbox,
+                text(self.t("flash_erase_frp_desc").to_string())
+                    .size(theme::text_size::BODY_SMALL)
+                    .style(muted_style)
+                    .width(Length::Fill)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            ]
+            .spacing(6.0)
+            .width(Length::Fill),
+        )
+        .padding([12, 16])
+        .width(Length::Fill)
+        .style(|t: &Theme| {
+            let p = pal_of(t);
+            container::Style {
+                background: Some(p.surface_container_low.into()),
+                border: iced::Border {
+                    color: p.outline_variant,
+                    width: 1.0,
+                    radius: theme::shape::MD.into(),
+                },
+                ..Default::default()
+            }
+        });
+        cards = cards
+            .push(Space::new().height(Length::Fixed(8.0)))
+            .push(frp_option);
         // Below the options so choosing either one does not move the rows. The
         // risk of keeping data is stated where Keep is chosen; the erase banner
         // states only its consequence and is outlined, so it does not become a
@@ -633,6 +674,65 @@ impl App {
         wizard_selection_step(
             content_width,
             self.t("flash_data_title").to_string(),
+            cards.into(),
+        )
+    }
+
+    pub(crate) fn flash_slot_step(&self) -> Element<'_, Message> {
+        use ltbox_device::edl::FlashSlot;
+
+        let size_class = self.window_size_class();
+        let content_width = self.window_size.0
+            - match size_class {
+                WindowSizeClass::Compact => SIDEBAR_RAIL_WIDTH,
+                WindowSizeClass::Expanded => SIDEBAR_EXPANDED_WIDTH,
+            };
+        let icon_size = self.wizard_list_icon(WIZARD_LIST_GLYPH_ICON_SIZE);
+        let metrics = self.wizard_list_metrics(WIZARD_LIST_LABEL_SIZE, WIZARD_LIST_DESC_SIZE);
+        let mut cards = column![
+            wizard_list_option_card_recommended(
+                lucide_list_primary(icon::root_gki(), icon_size),
+                self.t("flash_slot_a"),
+                self.t("flash_slot_a_desc"),
+                self.flash.slot == Some(FlashSlot::A),
+                Some(Message::Flash(FlashMsg::FlashSlot(FlashSlot::A))),
+                metrics,
+                (
+                    self.t("root_recommended_label"),
+                    self.t("flash_slot_a_recommended_tip"),
+                ),
+            ),
+            wizard_list_option_card(
+                lucide_list_primary(icon::root_gki(), icon_size),
+                self.t("flash_slot_b"),
+                self.t("flash_slot_b_desc"),
+                self.flash.slot == Some(FlashSlot::B),
+                Some(Message::Flash(FlashMsg::FlashSlot(FlashSlot::B))),
+                metrics,
+            ),
+        ]
+        .spacing(2.0)
+        .width(Length::Fill);
+
+        if self.flash.slot == Some(FlashSlot::B) {
+            cards = cards.push(
+                self.message_banner(
+                    BannerSeverity::Warning,
+                    icon::banner_warning(),
+                    self.t("flash_slot_b_note_title").to_string(),
+                    text(self.t("flash_slot_b_note_body").to_string())
+                        .size(theme::text_size::BODY_MEDIUM)
+                        .line_height(iced::widget::text::LineHeight::Absolute(20.0.into()))
+                        .style(warning_container_text_style)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                ),
+            );
+        }
+
+        wizard_selection_step(
+            content_width,
+            self.t("flash_slot_title").to_string(),
             cards.into(),
         )
     }
@@ -877,6 +977,14 @@ impl App {
             .to_string();
         let data_changed = base.is_some_and(|b| b.wipe != cfg.wipe);
 
+        let erase_frp = self
+            .t(if cfg.erase_frp { "common_yes" } else { "common_no" })
+            .to_string();
+        let erase_frp_changed = base.is_some_and(|b| b.erase_frp != cfg.erase_frp);
+
+        let slot = self.t(flash_slot_label_key(cfg.slot)).to_string();
+        let slot_changed = base.is_some_and(|b| b.slot != cfg.slot);
+
         // Short value labels (On / Auto / Manual / Off), not the verbose log
         // strings.
         let modify_region = self
@@ -959,6 +1067,24 @@ impl App {
             data_changed,
             Some(caution.clone()),
             open(ConfirmField::Data),
+        );
+        let frp_row = flash_confirm_definition_row(
+            self.t("flash_confirm_erase_frp").to_string(),
+            erase_frp,
+            None,
+            cfg.erase_frp,
+            erase_frp_changed,
+            Some(caution.clone()),
+            open(ConfirmField::EraseFrp),
+        );
+        let slot_row = flash_confirm_definition_row(
+            self.t("flash_confirm_slot").to_string(),
+            slot,
+            None,
+            false,
+            slot_changed,
+            Some(caution.clone()),
+            open(ConfirmField::Slot),
         );
         let region_edit_row = flash_confirm_definition_row(
             self.t("flash_confirm_region_edit").to_string(),
@@ -1048,6 +1174,8 @@ impl App {
             region_row,
             target_row,
             data_row,
+            frp_row,
+            slot_row,
             region_edit_row,
             rollback_row,
             country_row,

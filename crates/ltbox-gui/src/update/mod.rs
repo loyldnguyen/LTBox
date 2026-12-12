@@ -548,7 +548,7 @@ impl App {
                     && matches!(self.wf_config.country_action, CountryAction::Unset)
                 {
                     // Flash wizard — back to Data so user can switch wipe off.
-                    self.flash.back();
+                    self.flash.set_step(FlashStep::Data);
                 }
             }
             Message::SelectRegionTarget(target) => {

@@ -108,6 +108,14 @@ pub fn decrypt_file(input: &Path, output: &Path) -> Result<u64> {
     Ok(original_size)
 }
 
+/// SHA-256 digest of an in-memory byte slice.
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    let digest = Sha256::digest(data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_slice());
+    out
+}
+
 /// Lowercase hex SHA-256 of a file, streamed in 64 KiB chunks.
 pub fn sha256_file_hex(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
@@ -159,6 +167,13 @@ mod tests {
     use super::*;
 
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn sha256_bytes_matches_abc_digest() {
+        let digest = sha256_bytes(b"abc");
+        let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(hex, ABC_SHA256);
+    }
 
     #[test]
     fn github_digest_accepts_only_a_matching_sha256() {

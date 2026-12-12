@@ -4,9 +4,9 @@
 
 use crate::{
     ConnectionStatus, CountryPatchProgress, FirmwareIdentity, LiveLabels, PhaseReporter,
-    WorkflowConfig, active_slot_suffix, build_testkey_arb_overlays, efisp_suffix_for_vendor_boot,
-    fetch_efisp_asset, find_firmware_loader, fingerprint_token_match, is_rollback_protected_model,
-    open_edl_session, transition_to_edl,
+    WorkflowConfig, active_slot_suffix, build_testkey_arb_overlays_for_slot,
+    efisp_suffix_for_vendor_boot, fetch_efisp_asset, find_firmware_loader, fingerprint_token_match,
+    is_rollback_protected_model, open_edl_session, transition_to_edl,
 };
 use ltbox_core::{live, live_debug_tr, live_tr, tr_args};
 
@@ -456,18 +456,20 @@ fn backup_device_abl(
     Ok((lun, out))
 }
 
-/// Best-effort restore of the backed-up device `abl` onto `abl_a` on flash error paths: once the
-/// firmware's own (Lenovo-key) abl may have been written, the original testkey abl must go back,
-/// or the device keeps a Lenovo-key bootloader under a testkey-resigned chain. Failures are
-/// logged and swallowed; the caller is already returning an error and leaves the device in EDL
+/// Best-effort restore of the backed-up device `abl` onto `abl_<slot>` on flash error paths:
+/// once the firmware's own (Lenovo-key) abl may have been written, the original testkey abl must
+/// go back, or the device keeps a Lenovo-key bootloader under a testkey-resigned chain. Failures
+/// are logged and swallowed; the caller is already returning an error and leaves the device in EDL
 /// for retry.
 fn restore_abl_best_effort(
     session: &mut ltbox_device::edl::EdlSession,
     abl_restore: &Option<(u8, std::path::PathBuf)>,
+    target_slot: ltbox_device::edl::FlashSlot,
 ) {
     if let Some((lun, abl_img)) = abl_restore {
         live_tr!("ARB", "live_flash_abl_restore");
-        let _ = session.flash_partition("abl_a", abl_img, 0, *lun);
+        let abl_label = format!("abl{}", target_slot.suffix());
+        let _ = session.flash_partition(&abl_label, abl_img, 0, *lun);
     }
 }
 

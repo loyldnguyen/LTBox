@@ -731,6 +731,8 @@ fn apply_wizard_scene(app: &mut App, flow: Flow, step: WizardStep) {
         modify_rollback,
         manual_rollback_indices: None,
         wipe,
+        erase_frp: false,
+        slot: ltbox_device::edl::FlashSlot::A,
         country_action: CountryAction::Set("US".to_string()),
     };
 
@@ -740,6 +742,7 @@ fn apply_wizard_scene(app: &mut App, flow: Flow, step: WizardStep) {
         device_region: Some(DeviceRegion::Prc),
         target: Some(target),
         data_mode: Some(data_mode),
+        slot: Some(ltbox_device::edl::FlashSlot::A),
         firmware_folder: Some(FIRMWARE_FOLDER.to_string()),
         // Past the folder step the inspection has run. Testkey keeps the
         // Bootloader step out, so the step indices above stay valid.

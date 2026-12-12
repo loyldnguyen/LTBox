@@ -30,6 +30,8 @@ pub(crate) fn flash_worker(
 ) -> Result<(), String> {
     let edl_start = matches!(conn, ConnectionStatus::Edl);
     let started_in_fastboot = matches!(conn, ConnectionStatus::Fastboot);
+    let target_slot = cfg.slot;
+    let target_suffix = target_slot.suffix();
     let fw_dir = std::path::Path::new(&fw_folder);
     let target_is_canoe = firmware_identity
         .as_ref()
@@ -754,8 +756,9 @@ pub(crate) fn flash_worker(
     // or the user-supplied testkey ABL selected by the wizard.
     let mut abl_restore: Option<(u8, std::path::PathBuf)> = None;
     if let Some((_, path)) = &canoe_abl_stage {
-        let lun = ltbox_core::partition_lun::lun_for_partition("abl_a")
-            .ok_or_else(|| tr_args!("err_no_hardcoded_lun", partition = "abl_a"))
+        let abl_part = format!("abl{target_suffix}");
+        let lun = ltbox_core::partition_lun::lun_for_partition(&abl_part)
+            .ok_or_else(|| tr_args!("err_no_hardcoded_lun", partition = abl_part))
             .inspect_err(|_| abort_before_writes(&mut session, edl_start))?;
         abl_restore = Some((lun, path.clone()));
     }
@@ -903,7 +906,7 @@ pub(crate) fn flash_worker(
                     }
                 }
 
-                let built = build_testkey_arb_overlays(
+                let built = build_testkey_arb_overlays_for_slot(
                     &mut session,
                     fw_dir,
                     &arb_work_dir,
@@ -911,6 +914,7 @@ pub(crate) fn flash_worker(
                     manual_plan.map(|plan| plan.targets),
                     true,
                     resign_base.as_deref(),
+                    target_suffix,
                 );
                 let (mut overlays, _need) = match built {
                     Ok(built) => built,
@@ -920,11 +924,12 @@ pub(crate) fn flash_worker(
                     }
                 };
                 if let Some(vb) = region_vendor_boot {
-                    let lun = ltbox_core::partition_lun::lun_for_partition("vendor_boot_a")
-                        .ok_or_else(|| "no LUN for vendor_boot_a".to_string())
+                    let vb_label = format!("vendor_boot{target_suffix}");
+                    let lun = ltbox_core::partition_lun::lun_for_partition(&vb_label)
+                        .ok_or_else(|| format!("no LUN for {vb_label}"))
                         .inspect_err(|_| abort_before_writes(&mut session, edl_start))?;
                     let at = overlays.len().saturating_sub(1);
-                    overlays.insert(at, ("vendor_boot_a".to_string(), lun, vb));
+                    overlays.insert(at, (vb_label, lun, vb));
                 }
                 arb_patched = overlays;
                 if let Some(path) = &user_abl {
@@ -991,7 +996,7 @@ pub(crate) fn flash_worker(
                 let _ = std::fs::remove_dir_all(&arb_work_dir);
                 std::fs::create_dir_all(&arb_work_dir)
                     .map_err(|e| tr_args!("err_arb_work_dir_failed", error = e))?;
-                build_testkey_arb_overlays(
+                build_testkey_arb_overlays_for_slot(
                     &mut session,
                     fw_dir,
                     &arb_work_dir,
@@ -999,10 +1004,16 @@ pub(crate) fn flash_worker(
                     Some(plan.targets),
                     false,
                     None,
+                    target_suffix,
                 )
             } else {
-                manual::build_manual_rollback_overlays(fw_dir, &arb_work_dir, plan)
-                    .map(|overlays| (overlays, false))
+                manual::build_manual_rollback_overlays_for_slot(
+                    fw_dir,
+                    &arb_work_dir,
+                    plan,
+                    target_suffix,
+                )
+                .map(|overlays| (overlays, false))
             }
         })();
         match staged {
@@ -1042,7 +1053,7 @@ pub(crate) fn flash_worker(
                 crate::arb_overlay::DeviceFloors::Known(device.boot_floor, device.vbs_floor)
             }
         };
-        let (overlays, need) = build_testkey_arb_overlays(
+        let (overlays, need) = build_testkey_arb_overlays_for_slot(
             &mut session,
             fw_dir,
             &arb_work_dir,
@@ -1050,6 +1061,7 @@ pub(crate) fn flash_worker(
             None,
             false,
             None,
+            target_suffix,
         )
         .inspect_err(|_| abort_before_writes(&mut session, edl_start))?;
         canoe_arb_need = need;
@@ -1081,13 +1093,15 @@ pub(crate) fn flash_worker(
             (None, None) => (None, None),
         };
 
+        let boot_slot_label = format!("boot{target_suffix}");
+        let vbs_slot_label = format!("vbmeta_system{target_suffix}");
         // (base, on-disk filename, slot label, device floor for this location)
         let label_pairs: [(&str, &str, &str, Option<u64>); 2] = [
-            ("boot", "boot.img", "boot_a", boot_floor),
+            ("boot", "boot.img", &boot_slot_label, boot_floor),
             (
                 "vbmeta_system",
                 "vbmeta_system.img",
-                "vbmeta_system_a",
+                &vbs_slot_label,
                 vbs_floor,
             ),
         ];
@@ -1316,13 +1330,24 @@ pub(crate) fn flash_worker(
         return Err(ltbox_core::i18n::tr("err_abl_efisp_undetermined"));
     }
     if target_is_canoe {
-        validate_canoe_rawprogram(&raw_xmls, canoe_abl_snapshot.as_deref(), no_efisp_load)
-            .inspect_err(|_| abort_before_writes(&mut session, edl_start))?;
+        validate_canoe_rawprogram(
+            &raw_xmls,
+            canoe_abl_snapshot.as_deref(),
+            no_efisp_load,
+            target_slot,
+        )
+        .inspect_err(|_| abort_before_writes(&mut session, edl_start))?;
     }
     phases.mark_writes_started();
-    if let Err(e) = session.flash_rawprogram_with_wipe(&raw_xmls, &patch_xmls, cfg.wipe) {
+    if let Err(e) = session.flash_rawprogram_with_options(
+        &raw_xmls,
+        &patch_xmls,
+        cfg.wipe,
+        cfg.erase_frp,
+        target_slot,
+    ) {
         let err = tr_args!("err_flash_firmware_failed", error = e.to_string());
-        restore_abl_best_effort(&mut session, &abl_restore);
+        restore_abl_best_effort(&mut session, &abl_restore, target_slot);
         return Err(err);
     }
 
@@ -1353,18 +1378,19 @@ pub(crate) fn flash_worker(
             label = e.partition,
             error = e.source.to_string()
         );
-        restore_abl_best_effort(&mut session, &abl_restore);
+        restore_abl_best_effort(&mut session, &abl_restore, target_slot);
         return Err(err);
     }
 
-    // Write the selected testkey bootloader on abl_a (the device backup in the
-    // normal path, or the user's ABL override). The firmware's own abl would
+    // Write the selected testkey bootloader on abl_<slot> (the device backup in
+    // the normal path, or the user's ABL override). The firmware's own abl would
     // re-root the chain to the Lenovo key and reject the re-signed images; a failed restore
     // leaves the device in EDL rather than resetting into that mismatch.
     if let Some((lun, abl_img)) = &abl_restore {
         live_tr!("ARB", "live_flash_abl_restore");
         phases.mark_writes_started();
-        if let Err(e) = session.flash_partition("abl_a", abl_img, 0, *lun) {
+        let abl_label = format!("abl{target_suffix}");
+        if let Err(e) = session.flash_partition(&abl_label, abl_img, 0, *lun) {
             return Err(tr_args!(
                 "err_flash_abl_restore_failed",
                 error = e.to_string()
@@ -1426,9 +1452,11 @@ pub(crate) fn flash_worker(
     // run after rawprogram and any ARB overlays, so stock XML entries cannot put the unconverted
     // ROW pair back.
     if let Some(output) = &region_pair {
+        let vendor_boot_label = format!("vendor_boot{target_suffix}");
+        let vbmeta_label = format!("vbmeta{target_suffix}");
         let overlays: [(&str, &std::path::Path); 2] = [
-            ("vendor_boot_a", output.vendor_boot.as_path()),
-            ("vbmeta_a", output.vbmeta.as_path()),
+            (vendor_boot_label.as_str(), output.vendor_boot.as_path()),
+            (vbmeta_label.as_str(), output.vbmeta.as_path()),
         ];
         let images = overlays
             .into_iter()
@@ -1519,10 +1547,10 @@ pub(crate) fn flash_worker(
         }
     }
 
-    // Mark `_a` active before reset. Lenovo rawprograms only target `_a`; without this the SoC may
-    // keep booting a previously active `_b` and never run the new firmware.
+    // Mark the chosen slot active before reset so the SoC boots the freshly
+    // written slot on next reset.
     phases.mark_writes_started();
-    if let Err(e) = session.set_active_slot_a() {
+    if let Err(e) = session.set_active_slot(target_slot) {
         return Err(tr_args!(
             "err_flash_set_bootable_lun_failed",
             error = e.to_string()
@@ -1617,19 +1645,48 @@ fn validate_canoe_rawprogram(
     xmls: &[std::path::PathBuf],
     expected_abl: Option<&[u8]>,
     no_efisp_load: bool,
+    target_slot: ltbox_device::edl::FlashSlot,
 ) -> Result<(), String> {
     let invalid = || ltbox_core::i18n::tr("err_abl_efisp_undetermined");
+    let has_explicit_abl_b = target_slot == ltbox_device::edl::FlashSlot::B
+        && xmls.iter().any(|xml| {
+            let Ok(content) = ltbox_core::xml::read(xml) else {
+                return false;
+            };
+            let Ok(doc) = ltbox_core::xml::parse(&content) else {
+                return false;
+            };
+            doc.descendants().any(|node| {
+                node.tag_name().name().eq_ignore_ascii_case("program")
+                    && node.attribute("label").unwrap_or("").trim() == "abl_b"
+                    && !node.attribute("filename").unwrap_or("").trim().is_empty()
+                    && node
+                        .attribute("num_partition_sectors")
+                        .unwrap_or("0")
+                        .parse::<u64>()
+                        .unwrap_or(0)
+                        > 0
+            })
+        });
+    let target_abl_label = if has_explicit_abl_b {
+        "abl_b"
+    } else {
+        "abl_a"
+    };
     let mut found_abl = false;
     for xml in xmls {
         let content = ltbox_core::xml::read(xml).map_err(|_| invalid())?;
         let doc = ltbox_core::xml::parse(&content).map_err(|_| invalid())?;
         for node in doc.descendants() {
             let label = node.attribute("label").unwrap_or("").trim();
-            if !matches!(label, "abl_a" | "efisp") {
+            if label != target_abl_label && label != "efisp" {
                 continue;
             }
             let kind = node.tag_name().name();
-            if label == "abl_a" && kind.eq_ignore_ascii_case("erase") && expected_abl.is_some() {
+            if label == target_abl_label
+                && kind.eq_ignore_ascii_case("erase")
+                && expected_abl.is_some()
+            {
                 return Err(invalid());
             }
             if !kind.eq_ignore_ascii_case("program") {
@@ -1647,7 +1704,7 @@ fn validate_canoe_rawprogram(
             if label == "efisp" && no_efisp_load {
                 return Err(ltbox_core::i18n::tr("err_abl_efisp_not_loaded"));
             }
-            if label == "abl_a"
+            if label == target_abl_label
                 && let Some(expected) = expected_abl
             {
                 let offset = node
@@ -1954,9 +2011,23 @@ mod tests {
             std::fs::write(&xml, format!(
                 r#"<data><program label="abl_a" filename="{file}" num_partition_sectors="256" file_sector_offset="{offset}"/>{extra}</data>"#
             )).unwrap();
-            super::validate_canoe_rawprogram(std::slice::from_ref(&xml), Some(expected), true)
+            super::validate_canoe_rawprogram(
+                std::slice::from_ref(&xml),
+                Some(expected),
+                true,
+                ltbox_device::edl::FlashSlot::A,
+            )
         };
         assert!(check("abl.elf", 0, "").is_ok());
+        assert!(
+            super::validate_canoe_rawprogram(
+                std::slice::from_ref(&xml),
+                Some(expected),
+                true,
+                ltbox_device::edl::FlashSlot::B,
+            )
+            .is_ok()
+        );
         assert!(check("other.elf", 0, "").is_err());
         assert!(check("abl.elf", 1, "").is_err());
         assert!(check("", 0, "").is_err());

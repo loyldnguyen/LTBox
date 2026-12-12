@@ -3,6 +3,7 @@
 
 use super::*;
 use ltbox_core::{live_debug_tr, live_tr};
+use std::collections::{HashMap, HashSet};
 
 /// Parsed before any destructive command; device-side expressions stay verbatim.
 struct PatchNodePlan {
@@ -363,6 +364,177 @@ fn ensure_node_within_lun(
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+struct SlotTarget {
+    label: String,
+    lun: u8,
+    start_sector: String,
+    num_sectors: usize,
+}
+
+#[derive(Debug, Default)]
+struct SlotBRemap {
+    explicit_b_bases: HashSet<String>,
+    b_targets: HashMap<String, SlotTarget>,
+}
+
+fn strip_slot_a(label: &str) -> Option<&str> {
+    label.strip_suffix("_a").or_else(|| label.strip_suffix("_A"))
+}
+
+fn strip_slot_b(label: &str) -> Option<&str> {
+    label.strip_suffix("_b").or_else(|| label.strip_suffix("_B"))
+}
+
+impl SlotBRemap {
+    fn from_xmls(program_xmls: &[PathBuf]) -> Result<Self> {
+        let mut out = Self::default();
+        for xml_path in program_xmls {
+            let xml_content = ltbox_core::xml::read(xml_path)?;
+            let doc = ltbox_core::xml::parse(&xml_content).map_err(|e| {
+                EdlError::Session(format!("XML parse error in {}: {e}", xml_path.display()))
+            })?;
+            for node in doc
+                .descendants()
+                .filter(|node| node.tag_name().name().eq_ignore_ascii_case("program"))
+            {
+                let label = node.attribute("label").unwrap_or("").trim();
+                let Some(base) = strip_slot_b(label) else {
+                    continue;
+                };
+                if base.is_empty() {
+                    continue;
+                }
+                let ctx = format!("{} <program label={label}>", xml_path.display());
+                let num_sectors: usize =
+                    parse_xml_attr(&node, "num_partition_sectors", 0usize, &ctx)?;
+                if num_sectors == 0 {
+                    continue;
+                }
+                if node.attribute("physical_partition_number").is_none()
+                    || node.attribute("start_sector").is_none()
+                {
+                    continue;
+                }
+                let lun: u8 = parse_xml_attr(&node, "physical_partition_number", 0u8, &ctx)?;
+                let start_sector = node.attribute("start_sector").unwrap_or("0").trim().to_string();
+                let base_lower = base.to_ascii_lowercase();
+                out.b_targets.entry(base_lower.clone()).or_insert(SlotTarget {
+                    label: label.to_string(),
+                    lun,
+                    start_sector,
+                    num_sectors,
+                });
+                let filename = node.attribute("filename").unwrap_or("").trim();
+                if !filename.is_empty() {
+                    out.explicit_b_bases.insert(base_lower);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn populate_gpt_fallbacks(
+        &mut self,
+        session: &mut EdlSession,
+        program_xmls: &[PathBuf],
+        sector_size: u64,
+    ) -> Result<()> {
+        for xml_path in program_xmls {
+            let xml_content = ltbox_core::xml::read(xml_path)?;
+            let doc = ltbox_core::xml::parse(&xml_content).map_err(|e| {
+                EdlError::Session(format!("XML parse error in {}: {e}", xml_path.display()))
+            })?;
+            let xml_dir = xml_path.parent().unwrap_or(Path::new("."));
+            for node in doc
+                .descendants()
+                .filter(|node| node.tag_name().name().eq_ignore_ascii_case("program"))
+            {
+                let ProgramNodePlan::Write(write) = plan_program_node(&node, xml_dir, sector_size)?
+                else {
+                    continue;
+                };
+                let Some(base) = strip_slot_a(&write.label) else {
+                    continue;
+                };
+                let base_lower = base.to_ascii_lowercase();
+                if self.explicit_b_bases.contains(&base_lower)
+                    || self.b_targets.contains_key(&base_lower)
+                {
+                    continue;
+                }
+                let b_label = format!("{base}_b");
+                let primary_lun = if write.lun == 1 {
+                    2
+                } else {
+                    ltbox_core::partition_lun::lun_for_partition(&b_label).unwrap_or(write.lun)
+                };
+                let (found_lun, (start, end)) =
+                    match session.find_partition(&b_label, 0, primary_lun) {
+                        Ok(span) => (primary_lun, span),
+                        Err(EdlError::PartitionNotFound(_)) if primary_lun != write.lun => {
+                            let span = session.find_partition(&b_label, 0, write.lun)?;
+                            (write.lun, span)
+                        }
+                        Err(e) => return Err(e),
+                    };
+                let span = EdlSession::partition_span_sectors(&b_label, start, end)?;
+                self.b_targets.insert(
+                    base_lower,
+                    SlotTarget {
+                        label: b_label,
+                        lun: found_lun,
+                        start_sector: start.to_string(),
+                        num_sectors: span,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_write(
+        &self,
+        mut write: ProgramWrite,
+        target_slot: FlashSlot,
+        sector_size: u64,
+    ) -> Result<Option<ProgramWrite>> {
+        if target_slot == FlashSlot::A {
+            return Ok(Some(write));
+        }
+        let Some(base) = strip_slot_a(&write.label) else {
+            return Ok(Some(write));
+        };
+        let base_lower = base.to_ascii_lowercase();
+        if self.explicit_b_bases.contains(&base_lower) {
+            return Ok(None);
+        }
+        let target = self.b_targets.get(&base_lower).ok_or_else(|| {
+            EdlError::Session(format!("slot_b target missing for {}", write.label))
+        })?;
+        let file_len = std::fs::metadata(&write.image_path)?.len();
+        let remaining_bytes = file_len.saturating_sub(write.byte_offset);
+        let needed_sectors = if sector_size == 0 {
+            write.num_sectors as u64
+        } else {
+            remaining_bytes
+                .div_ceil(sector_size)
+                .min(write.num_sectors as u64)
+        };
+        if needed_sectors > target.num_sectors as u64 {
+            return Err(EdlError::Session(format!(
+                "slot_b partition {} ({} sectors) is smaller than image ({} sectors)",
+                target.label, target.num_sectors, needed_sectors
+            )));
+        }
+        write.label = target.label.clone();
+        write.lun = target.lun;
+        write.start_sector = target.start_sector.clone();
+        write.num_sectors = write.num_sectors.min(target.num_sectors);
+        Ok(Some(write))
+    }
+}
+
 impl EdlSession {
     /// Memoised [`Self::physical_lun_sector_count`] for the rawprogram bounds
     /// check; probed once per LUN. `None` (no readable GPT header) skips the
@@ -390,8 +562,11 @@ impl EdlSession {
         }
     }
 
-    /// Erased on wipe=true. frp is intentionally not erased.
+    /// Erased on wipe=true. frp is controlled separately via `erase_frp`.
     const WIPE_ERASE_BASES: &'static [&'static str] = &["userdata", "metadata"];
+
+    /// Erased only when the user opts into erasing FRP.
+    const FRP_ERASE_BASES: &'static [&'static str] = &["frp"];
 
     /// Skipped on wipe=false.
     const KEEP_DATA_SKIP_BASES: &'static [&'static str] = &["userdata", "metadata"];
@@ -406,6 +581,10 @@ impl EdlSession {
 
     fn wipe_labels(label: &str) -> bool {
         Self::label_matches_base(label, Self::WIPE_ERASE_BASES)
+    }
+
+    fn frp_labels(label: &str) -> bool {
+        Self::label_matches_base(label, Self::FRP_ERASE_BASES)
     }
 
     fn keep_data_skip_labels(label: &str) -> bool {
@@ -474,6 +653,19 @@ impl EdlSession {
         patch_xmls: &[PathBuf],
         wipe: bool,
     ) -> Result<()> {
+        self.flash_rawprogram_with_options(program_xmls, patch_xmls, wipe, false, FlashSlot::A)
+    }
+
+    /// Flash rawprograms with explicit user-data mode, optional FRP erase, and
+    /// target A/B slot selection (`FlashSlot::A` or `FlashSlot::B`).
+    pub fn flash_rawprogram_with_options(
+        &mut self,
+        program_xmls: &[PathBuf],
+        patch_xmls: &[PathBuf],
+        wipe: bool,
+        erase_frp: bool,
+        target_slot: FlashSlot,
+    ) -> Result<()> {
         let patch_plans = patch_xmls
             .iter()
             .map(|path| plan_patch_xml(path))
@@ -484,19 +676,58 @@ impl EdlSession {
         } else {
             collect_protected_ranges(program_xmls)?
         };
-        self.preflight_rawprogram_nodes(program_xmls, !wipe, wipe, &protected_ranges)?;
-        register_flash_bytes(self.rawprogram_transfer_bytes(program_xmls, wipe)?);
+        let sector_size = self.dev.fh_config().storage_sector_size as u64;
+        let remap = if target_slot == FlashSlot::B {
+            let mut r = SlotBRemap::from_xmls(program_xmls)?;
+            r.populate_gpt_fallbacks(self, program_xmls, sector_size)?;
+            r
+        } else {
+            SlotBRemap::default()
+        };
+        let pre_erase_plan = Self::collect_pre_erase_plan(program_xmls, wipe, erase_frp)?;
+        self.preflight_rawprogram_nodes(
+            program_xmls,
+            !wipe,
+            erase_frp,
+            &pre_erase_plan,
+            &protected_ranges,
+            target_slot,
+            &remap,
+        )?;
+        register_flash_bytes(self.rawprogram_transfer_bytes(
+            program_xmls,
+            wipe,
+            erase_frp,
+            target_slot,
+            &remap,
+        )?);
 
         if wipe {
             live_tr!("Flash", "log_flash_wipe_enabled");
-            self.pre_erase_wipe_labels(program_xmls)?;
         } else {
             live_tr!("Flash", "log_flash_wipe_disabled");
         }
+        if erase_frp {
+            live_tr!("Flash", "log_flash_frp_erase_enabled");
+        }
+        if !pre_erase_plan.is_empty() {
+            self.execute_pre_erase_plan(&pre_erase_plan)?;
+        }
 
+        let mut flashed_super = false;
+        let mut touched_luns: Vec<u8> = Vec::new();
         for xml_path in program_xmls {
             live_tr!("EDL", "log_edl_flash_cmd", path = xml_path.display());
-            self.flash_one_rawprogram(xml_path, wipe, &protected_ranges)?;
+            let (xml_super, xml_luns) = self.flash_one_rawprogram(
+                xml_path,
+                wipe,
+                erase_frp,
+                &protected_ranges,
+                target_slot,
+                &remap,
+            )?;
+            flashed_super |= xml_super;
+            touched_luns.extend(xml_luns);
         }
         for (xml_path, plans) in patch_xmls.iter().zip(&patch_plans) {
             // File name only; the firmware folder is already known.
@@ -506,6 +737,27 @@ impl EdlSession {
                 .unwrap_or_else(|| xml_path.display().to_string());
             live_tr!("EDL", "log_edl_patch_xml_cmd", path = display_name);
             self.apply_patch_plans(plans)?;
+        }
+
+        let frp_erased_in_pre_erase = pre_erase_plan
+            .iter()
+            .any(|entry| Self::frp_labels(&entry.label));
+        if erase_frp && !frp_erased_in_pre_erase {
+            let frp_lun = ltbox_core::partition_lun::lun_for_partition("frp").unwrap_or(0);
+            self.erase_partition_by_name("frp", 0, frp_lun)?;
+        }
+
+        if target_slot == FlashSlot::B {
+            if !touched_luns.contains(&0) {
+                touched_luns.push(0);
+            }
+            if !touched_luns.contains(&4) {
+                touched_luns.push(4);
+            }
+            self.activate_gpt_slot_b_for_luns(&touched_luns)?;
+            if flashed_super {
+                self.populate_super_slot_b_on_device()?;
+            }
         }
         Ok(())
     }
@@ -525,13 +777,28 @@ impl EdlSession {
             .map(|path| plan_patch_xml(path))
             .collect::<Result<Vec<_>>>()?;
         Self::preflight_rawprogram_super_images(program_xmls)?;
-        self.preflight_rawprogram_nodes(program_xmls, false, false, &[])?;
-        register_flash_bytes(self.rawprogram_transfer_bytes(program_xmls, true)?);
+        let remap = SlotBRemap::default();
+        self.preflight_rawprogram_nodes(
+            program_xmls,
+            false,
+            false,
+            &[],
+            &[],
+            FlashSlot::A,
+            &remap,
+        )?;
+        register_flash_bytes(self.rawprogram_transfer_bytes(
+            program_xmls,
+            true,
+            false,
+            FlashSlot::A,
+            &remap,
+        )?);
 
         for xml_path in program_xmls {
             live_tr!("EDL", "log_edl_flash_cmd", path = xml_path.display());
             // `wipe = true` only disables the keep-data skip; no pre-erase runs.
-            self.flash_one_rawprogram(xml_path, true, &[])?;
+            self.flash_one_rawprogram(xml_path, true, false, &[], FlashSlot::A, &remap)?;
         }
         for (xml_path, plans) in patch_xmls.iter().zip(&patch_plans) {
             let display_name = xml_path
@@ -546,7 +813,14 @@ impl EdlSession {
 
     /// Total padded bytes the rawprogram pass will write, registered up front
     /// so the progress denominator stays stable.
-    fn rawprogram_transfer_bytes(&self, program_xmls: &[PathBuf], wipe: bool) -> Result<u64> {
+    fn rawprogram_transfer_bytes(
+        &self,
+        program_xmls: &[PathBuf],
+        wipe: bool,
+        erase_frp: bool,
+        target_slot: FlashSlot,
+        remap: &SlotBRemap,
+    ) -> Result<u64> {
         let sector_size = self.dev.fh_config().storage_sector_size;
         let mut total = 0u64;
         for xml_path in program_xmls {
@@ -560,30 +834,30 @@ impl EdlSession {
                 .filter(|node| node.tag_name().name().eq_ignore_ascii_case("program"))
             {
                 let label = node.attribute("label").unwrap_or("").trim();
-                if !wipe && Self::keep_data_skip_labels(label) {
+                if (!wipe && Self::keep_data_skip_labels(label))
+                    || (erase_frp && Self::frp_labels(label))
+                {
                     continue;
                 }
-                let filename = node.attribute("filename").unwrap_or("").trim();
-                let ctx = format!("{} <program label={label}>", xml_path.display());
-                let num_sectors: usize =
-                    parse_xml_attr(&node, "num_partition_sectors", 0usize, &ctx)?;
-                if filename.is_empty() || num_sectors == 0 {
+                let ProgramNodePlan::Write(write) =
+                    plan_program_node(&node, xml_dir, sector_size as u64)?
+                else {
                     continue;
-                }
-                let image_path = ltbox_core::safe_path::safe_join(xml_dir, filename)
-                    .map_err(|e| EdlError::Session(e.to_string()))?;
-                if image_path.exists() {
-                    total = total.saturating_add(padded_transfer_bytes(num_sectors, sector_size)?);
-                }
+                };
+                let Some(write) = remap.resolve_write(write, target_slot, sector_size as u64)?
+                else {
+                    continue;
+                };
+                total = total
+                    .saturating_add(padded_transfer_bytes(write.num_sectors, sector_size)?);
             }
         }
         Ok(total)
     }
 
-    /// Erase every `<program>` whose label is in `WIPE_ERASE_BASES`
-    /// using XML-reported coordinates. Skips partitions absent from the XMLs.
-    fn pre_erase_wipe_labels(&mut self, program_xmls: &[PathBuf]) -> Result<()> {
-        for entry in Self::collect_wipe_erase_plan(program_xmls)? {
+    /// Erase every entry in `plan` using XML-reported coordinates.
+    fn execute_pre_erase_plan(&mut self, plan: &[WipeErasePlanEntry]) -> Result<()> {
+        for entry in plan {
             // The pre-erase takes the same untrusted XML geometry as the
             // `<program>` pass, so it gets the same capacity bound.
             let ctx = format!("<program label={}> pre-erase", entry.label);
@@ -600,9 +874,14 @@ impl EdlSession {
         Ok(())
     }
 
-    pub(super) fn collect_wipe_erase_plan(
+    pub(super) fn collect_pre_erase_plan(
         program_xmls: &[PathBuf],
+        wipe: bool,
+        erase_frp: bool,
     ) -> Result<Vec<WipeErasePlanEntry>> {
+        if !wipe && !erase_frp {
+            return Ok(Vec::new());
+        }
         let mut plan = Vec::new();
         for xml_path in program_xmls {
             let xml_content = ltbox_core::xml::read(xml_path)?;
@@ -614,7 +893,9 @@ impl EdlSession {
                     continue;
                 }
                 let label = node.attribute("label").unwrap_or("").trim();
-                if !Self::wipe_labels(label) {
+                let matches =
+                    (wipe && Self::wipe_labels(label)) || (erase_frp && Self::frp_labels(label));
+                if !matches {
                     continue;
                 }
                 let ctx = format!("{} <program label={label}>", xml_path.display());
@@ -638,30 +919,66 @@ impl EdlSession {
         Ok(plan)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn collect_wipe_erase_plan(
+        program_xmls: &[PathBuf],
+    ) -> Result<Vec<WipeErasePlanEntry>> {
+        Self::collect_pre_erase_plan(program_xmls, true, false)
+    }
+
     fn flash_one_rawprogram(
         &mut self,
         xml_path: &Path,
         wipe: bool,
+        erase_frp: bool,
         protected_ranges: &[ProtectedRange],
-    ) -> Result<()> {
+        target_slot: FlashSlot,
+        remap: &SlotBRemap,
+    ) -> Result<(bool, Vec<u8>)> {
         let xml_content = ltbox_core::xml::read(xml_path)?;
         let doc = ltbox_core::xml::parse(&xml_content).map_err(|e| {
             EdlError::Session(format!("XML parse error in {}: {e}", xml_path.display()))
         })?;
         let xml_dir = xml_path.parent().unwrap_or(Path::new("."));
+        let sector_size = self.dev.fh_config().storage_sector_size as u64;
+        let mut flashed_super = false;
+        let mut touched_luns = Vec::new();
 
         for node in doc.descendants() {
             match node.tag_name().name().to_lowercase().as_str() {
                 "program" => {
+                    let label = node.attribute("label").unwrap_or("").trim();
                     // Keep-data: skip userdata/metadata entries.
-                    if !wipe {
-                        let label = node.attribute("label").unwrap_or("").trim();
-                        if Self::keep_data_skip_labels(label) {
-                            live_tr!("EDL", "log_edl_skip_keep_data", label = label);
+                    if !wipe && Self::keep_data_skip_labels(label) {
+                        live_tr!("EDL", "log_edl_skip_keep_data", label = label);
+                        continue;
+                    }
+                    if erase_frp && Self::frp_labels(label) {
+                        continue;
+                    }
+                    let write = match plan_program_node(&node, xml_dir, sector_size)? {
+                        ProgramNodePlan::Skip => continue,
+                        ProgramNodePlan::MissingImage { label, image_path } => {
+                            live_tr!(
+                                "EDL",
+                                "log_edl_skip_image_missing",
+                                label = label,
+                                path = image_path.display()
+                            );
                             continue;
                         }
+                        ProgramNodePlan::Write(write) => write,
+                    };
+                    let Some(write) = remap.resolve_write(write, target_slot, sector_size)? else {
+                        continue;
+                    };
+                    if write.label.eq_ignore_ascii_case("super") {
+                        flashed_super = true;
                     }
-                    self.flash_program_node(&node, xml_dir)?;
+                    if !touched_luns.contains(&write.lun) {
+                        touched_luns.push(write.lun);
+                    }
+                    self.flash_program_write(write)?;
                 }
                 "erase" => {
                     if let Some(label) = keep_data_erase_label(&node, wipe, protected_ranges)? {
@@ -673,18 +990,22 @@ impl EdlSession {
                 _ => continue,
             }
         }
-        Ok(())
+        Ok((flashed_super, touched_luns))
     }
 
     /// Resolve and bound every node a rawprogram pass will touch before the
     /// first write, so a bad node in a later XML cannot abort a half-written
     /// flash. The transfer runs the same planners, so the two cannot drift.
+    #[allow(clippy::too_many_arguments)]
     fn preflight_rawprogram_nodes(
         &mut self,
         program_xmls: &[PathBuf],
         skip_keep_data: bool,
-        pre_erase: bool,
+        skip_frp_writes: bool,
+        pre_erase_plan: &[WipeErasePlanEntry],
         protected_ranges: &[ProtectedRange],
+        target_slot: FlashSlot,
+        remap: &SlotBRemap,
     ) -> Result<()> {
         let sector_size = self.dev.fh_config().storage_sector_size as u64;
         for xml_path in program_xmls {
@@ -697,11 +1018,15 @@ impl EdlSession {
                 match node.tag_name().name().to_lowercase().as_str() {
                     "program" => {
                         let label = node.attribute("label").unwrap_or("").trim();
-                        if skip_keep_data && Self::keep_data_skip_labels(label) {
+                        if (skip_keep_data && Self::keep_data_skip_labels(label))
+                            || (skip_frp_writes && Self::frp_labels(label))
+                        {
                             continue;
                         }
                         if let ProgramNodePlan::Write(write) =
                             plan_program_node(&node, xml_dir, sector_size)?
+                            && let Some(write) =
+                                remap.resolve_write(write, target_slot, sector_size)?
                         {
                             let ctx =
                                 format!("{} <program label={}>", xml_path.display(), write.label);
@@ -733,35 +1058,14 @@ impl EdlSession {
                 }
             }
         }
-        if pre_erase {
-            for entry in Self::collect_wipe_erase_plan(program_xmls)? {
-                let ctx = format!("<program label={}> pre-erase", entry.label);
-                self.guard_node_within_lun(
-                    &ctx,
-                    entry.lun,
-                    &entry.start_sector,
-                    entry.num_sectors,
-                )?;
-            }
+        for entry in pre_erase_plan {
+            let ctx = format!("<program label={}> pre-erase", entry.label);
+            self.guard_node_within_lun(&ctx, entry.lun, &entry.start_sector, entry.num_sectors)?;
         }
         Ok(())
     }
 
-    fn flash_program_node(&mut self, node: &roxmltree::Node<'_, '_>, xml_dir: &Path) -> Result<()> {
-        let sector_size = self.dev.fh_config().storage_sector_size as u64;
-        let write = match plan_program_node(node, xml_dir, sector_size)? {
-            ProgramNodePlan::Skip => return Ok(()),
-            ProgramNodePlan::MissingImage { label, image_path } => {
-                live_tr!(
-                    "EDL",
-                    "log_edl_skip_image_missing",
-                    label = label,
-                    path = image_path.display()
-                );
-                return Ok(());
-            }
-            ProgramNodePlan::Write(write) => write,
-        };
+    fn flash_program_write(&mut self, write: ProgramWrite) -> Result<()> {
         let ProgramWrite {
             label,
             image_path,
@@ -1201,5 +1505,96 @@ mod tests {
         let rawprogram = fw.path().join("rawprogram0.xml");
         EdlSession::preflight_rawprogram_super_images(&[rawprogram])
             .expect("present split-super and optional missing images should pass preflight");
+    }
+
+    #[test]
+    fn pre_erase_plan_respects_wipe_and_erase_frp_combinations() {
+        let rawprogram = TempXml::new(
+            r#"
+            <data>
+              <program label="metadata" physical_partition_number="0" start_sector="8192" num_partition_sectors="2048" />
+              <program label="frp" physical_partition_number="0" start_sector="24576" num_partition_sectors="128" />
+              <program label="userdata" physical_partition_number="0" start_sector="65536" num_partition_sectors="8192" />
+            </data>
+            "#,
+        );
+        let labels = |wipe: bool, erase_frp: bool| -> Vec<String> {
+            EdlSession::collect_pre_erase_plan(&[rawprogram.path()], wipe, erase_frp)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.label)
+                .collect()
+        };
+        assert_eq!(labels(false, false), Vec::<String>::new());
+        assert_eq!(labels(false, true), vec!["frp"]);
+        assert_eq!(labels(true, false), vec!["metadata", "userdata"]);
+        assert_eq!(labels(true, true), vec!["metadata", "frp", "userdata"]);
+    }
+
+    #[test]
+    fn slot_b_remap_redirects_slot_a_skips_explicit_b_and_keeps_unslotted() {
+        let fw = TempFirmwareDir::new();
+        fw.write_bytes("boot.img", &[0u8; 4096]);
+        fw.write_bytes("xbl.elf", &[0u8; 4096]);
+        fw.write_bytes("super.img", &[0u8; 4096]);
+        fw.write(
+            "rawprogram4.xml",
+            r#"<data>
+                <program label="boot_a" filename="boot.img" physical_partition_number="4" start_sector="100" num_partition_sectors="8" />
+                <program label="boot_b" filename="" physical_partition_number="4" start_sector="200" num_partition_sectors="8" />
+                <program label="xbl_a" filename="xbl.elf" physical_partition_number="1" start_sector="34" num_partition_sectors="8" />
+                <program label="xbl_b" filename="xbl.elf" physical_partition_number="2" start_sector="34" num_partition_sectors="8" />
+                <program label="super" filename="super.img" physical_partition_number="0" start_sector="500" num_partition_sectors="8" />
+            </data>"#,
+        );
+        let xml_path = fw.path().join("rawprogram4.xml");
+        let xmls = std::slice::from_ref(&xml_path);
+        let remap = SlotBRemap::from_xmls(xmls).unwrap();
+
+        let boot_a = ProgramWrite {
+            label: "boot_a".into(),
+            image_path: fw.path().join("boot.img"),
+            lun: 4,
+            slot: 0,
+            start_sector: "100".into(),
+            num_sectors: 8,
+            byte_offset: 0,
+        };
+        let remapped = remap
+            .resolve_write(boot_a, FlashSlot::B, 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(remapped.label, "boot_b");
+        assert_eq!(remapped.lun, 4);
+        assert_eq!(remapped.start_sector, "200");
+
+        let xbl_a = ProgramWrite {
+            label: "xbl_a".into(),
+            image_path: fw.path().join("xbl.elf"),
+            lun: 1,
+            slot: 0,
+            start_sector: "34".into(),
+            num_sectors: 8,
+            byte_offset: 0,
+        };
+        let xbl_resolved = remap.resolve_write(xbl_a, FlashSlot::B, 4096).unwrap();
+        assert!(xbl_resolved.is_none());
+
+        let super_write = ProgramWrite {
+            label: "super".into(),
+            image_path: fw.path().join("super.img"),
+            lun: 0,
+            slot: 0,
+            start_sector: "500".into(),
+            num_sectors: 8,
+            byte_offset: 0,
+        };
+        let kept = remap
+            .resolve_write(super_write, FlashSlot::B, 4096)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.label, "super");
+        assert_eq!(kept.lun, 0);
+        assert_eq!(kept.start_sector, "500");
     }
 }

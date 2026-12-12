@@ -1553,6 +1553,31 @@ impl App {
                     )
                 })
                 .collect(),
+            ConfirmField::EraseFrp => [false, true]
+                .into_iter()
+                .map(|erase| {
+                    (
+                        self.t(if erase { "common_yes" } else { "common_no" }).to_string(),
+                        cfg.erase_frp == erase,
+                        Message::Flash(FlashMsg::FlashConfirmSetEraseFrp(erase)),
+                        false,
+                    )
+                })
+                .collect(),
+            ConfirmField::Slot => [
+                ltbox_device::edl::FlashSlot::A,
+                ltbox_device::edl::FlashSlot::B,
+            ]
+            .into_iter()
+            .map(|s| {
+                (
+                    self.t(flash_slot_label_key(s)).to_string(),
+                    cfg.slot == s,
+                    Message::Flash(FlashMsg::FlashConfirmSetSlot(s)),
+                    false,
+                )
+            })
+            .collect(),
             ConfirmField::RegionEdit => [true, false]
                 .into_iter()
                 .map(|on| {
