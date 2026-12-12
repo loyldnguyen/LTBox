@@ -95,9 +95,12 @@ fn nav_bar_key_btn<'a>(
     enabled: bool,
     key: AndroidKey,
 ) -> Element<'a, Message> {
-    let content = row![glyph.size(16), text(label).size(theme::text_size::BODY_MEDIUM)]
-        .spacing(8)
-        .align_y(iced::Alignment::Center);
+    let content = row![
+        glyph.size(16),
+        text(label).size(theme::text_size::BODY_MEDIUM)
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center);
     button(
         container(content)
             .width(Length::Fill)
@@ -111,7 +114,11 @@ fn nav_bar_key_btn<'a>(
     .style(|t: &Theme, status| {
         let p = pal_of(t);
         let disabled = matches!(status, button::Status::Disabled);
-        let alpha = if disabled { 0.0 } else { theme::state_alpha(status) };
+        let alpha = if disabled {
+            0.0
+        } else {
+            theme::state_alpha(status)
+        };
         let border_color = if disabled {
             with_alpha(p.outline_variant, 0.5)
         } else {
@@ -238,7 +245,10 @@ impl App {
         let adb_ready = matches!(conn, ConnectionStatus::Adb);
         let slot_switch_ready = matches!(
             conn,
-            ConnectionStatus::Adb | ConnectionStatus::AdbRecovery | ConnectionStatus::Fastboot
+            ConnectionStatus::Adb
+                | ConnectionStatus::AdbRecovery
+                | ConnectionStatus::Fastboot
+                | ConnectionStatus::Edl
         );
         let busy = self.operation.is_running();
 
@@ -316,7 +326,10 @@ impl App {
         let pill = if self.adb_tools.scrcpy_running {
             status_pill(self.t("adbtools_scrcpy_status_running").to_string(), true)
         } else if self.adb_tools.scrcpy_downloading {
-            status_pill(self.t("adbtools_scrcpy_status_downloading").to_string(), true)
+            status_pill(
+                self.t("adbtools_scrcpy_status_downloading").to_string(),
+                true,
+            )
         } else if scrcpy_path.is_some() {
             status_pill(self.t("adbtools_scrcpy_status_ready").to_string(), true)
         } else {
@@ -334,7 +347,10 @@ impl App {
         .align_y(iced::Alignment::Center);
 
         let path_line = match scrcpy_path {
-            Some(path) => tr_args!("adbtools_scrcpy_path", path = elide_path_middle(path, 520.0)),
+            Some(path) => tr_args!(
+                "adbtools_scrcpy_path",
+                path = elide_path_middle(path, 520.0)
+            ),
             None => self.t("adbtools_scrcpy_missing_hint").to_string(),
         };
 
@@ -479,12 +495,16 @@ impl App {
         let is_a = matches!(current_slot, "_a" | "a");
         let is_b = matches!(current_slot, "_b" | "b");
 
+        let slot_pill = status_pill(
+            tr_args!("adbtools_slot_current", slot = slot_label),
+            is_a || is_b,
+        );
         let header = row![
             text(self.t("adbtools_slot_title").to_string())
                 .size(theme::text_size::TITLE_MEDIUM)
                 .font(theme::emphasis::medium())
                 .width(Length::Fill),
-            status_pill(tr_args!("adbtools_slot_current", slot = slot_label), is_a || is_b),
+            slot_pill,
         ]
         .spacing(12)
         .align_y(iced::Alignment::Center);

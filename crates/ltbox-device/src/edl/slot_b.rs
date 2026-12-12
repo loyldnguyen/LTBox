@@ -14,7 +14,7 @@ const GPT_ATTR_PRIORITY_MASK: u64 = 0x3 << GPT_ATTR_PRIORITY_SHIFT;
 const GPT_ATTR_ACTIVE_BIT: u64 = 1 << 50;
 // PRIORITY=3 (3<<48) | ACTIVE=1 (1<<50) | RETRIES=7 (7<<51), with
 // BOOT_SUCCESSFUL (bit 54) and UNBOOTABLE (bit 55) cleared.
-const GPT_ATTR_SLOT_B_ACTIVE_BITS: u64 = 0x3F << GPT_ATTR_PRIORITY_SHIFT;
+const GPT_ATTR_SLOT_ACTIVE_BITS: u64 = 0x3F << GPT_ATTR_PRIORITY_SHIFT;
 const GPT_ATTR_AB_BYTE_MASK: u64 = 0xFF << GPT_ATTR_PRIORITY_SHIFT;
 
 const LP_GEOMETRY_OFFSET: usize = 4096;
@@ -113,17 +113,11 @@ fn update_gpt_header_crcs(header: &mut [u8], entries_crc: u32) -> Result<()> {
     Ok(())
 }
 
-/// Update primary/backup GPT headers and partition entries so slot `_b` is
-/// active (type GUIDs swapped where they differ, `boot_b` / active slot bits
-/// promoted to active+priority=3+retries=7, `_a` deactivated, and CRCs rebuilt).
-/// Returns `Ok(true)` if any A/B pair existed and tables were updated.
-pub(super) fn activate_slot_b_in_gpt_tables(
-    primary_header: &mut [u8],
-    backup_header: &mut [u8],
-    entries: &mut [u8],
+fn collect_ab_pairs(
+    entries: &[u8],
     num_entries: u32,
     entry_size: u32,
-) -> Result<bool> {
+) -> Result<(usize, usize, Vec<(String, usize, usize)>)> {
     let entry_sz = entry_size as usize;
     if entry_sz < GPT_MIN_ENTRY_SIZE {
         return Err(EdlError::Session(format!(
@@ -157,38 +151,94 @@ pub(super) fn activate_slot_b_in_gpt_tables(
         }
     }
 
-    let mut matched_pairs: Vec<(String, usize, usize)> = pairs
+    let mut matched: Vec<(String, usize, usize)> = pairs
         .into_iter()
         .filter_map(|(base, (a, b))| Some((base, a?, b?)))
         .collect();
+    matched.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok((entry_sz, total_entries_bytes, matched))
+}
+
+fn detect_active_slot_in_gpt_entries(
+    entries: &[u8],
+    num_entries: u32,
+    entry_size: u32,
+) -> Result<Option<FlashSlot>> {
+    let (entry_sz, _, matched_pairs) = collect_ab_pairs(entries, num_entries, entry_size)?;
+    let mut fallback = None;
+    for (base, idx_a, idx_b) in matched_pairs {
+        let attr_a = read_u64_le(entries, idx_a * entry_sz + 48)?;
+        let attr_b = read_u64_le(entries, idx_b * entry_sz + 48)?;
+        let active_a = (attr_a & GPT_ATTR_ACTIVE_BIT) != 0;
+        let active_b = (attr_b & GPT_ATTR_ACTIVE_BIT) != 0;
+        let detected = match (active_a, active_b) {
+            (true, false) => Some(FlashSlot::A),
+            (false, true) => Some(FlashSlot::B),
+            _ => None,
+        };
+        if let Some(slot) = detected {
+            if base == "boot" {
+                return Ok(Some(slot));
+            }
+            if fallback.is_none() {
+                fallback = Some(slot);
+            }
+        }
+    }
+    Ok(fallback)
+}
+
+/// Update primary/backup GPT headers and partition entries so `target` (`_a`
+/// or `_b`) is active (type GUIDs swapped when switching away from the other
+/// slot, `boot` / active slot bits promoted to active+priority=3+retries=7,
+/// inactive slot deactivated, and CRCs rebuilt).
+/// Returns `Ok(true)` if any A/B pair existed and tables were updated.
+pub(super) fn activate_slot_in_gpt_tables(
+    primary_header: &mut [u8],
+    backup_header: &mut [u8],
+    entries: &mut [u8],
+    num_entries: u32,
+    entry_size: u32,
+    target: FlashSlot,
+    swap_type_guids: bool,
+) -> Result<bool> {
+    let (entry_sz, total_entries_bytes, matched_pairs) =
+        collect_ab_pairs(entries, num_entries, entry_size)?;
     if matched_pairs.is_empty() {
         return Ok(false);
     }
-    matched_pairs.sort_by(|left, right| left.0.cmp(&right.0));
 
     for (base, idx_a, idx_b) in matched_pairs {
-        let off_a = idx_a * entry_sz;
-        let off_b = idx_b * entry_sz;
+        let (off_target, off_other) = match target {
+            FlashSlot::A => (idx_a * entry_sz, idx_b * entry_sz),
+            FlashSlot::B => (idx_b * entry_sz, idx_a * entry_sz),
+        };
 
         // Swap partition type GUIDs if Qualcomm marked active/inactive slots
-        // with distinct type GUIDs.
-        let mut type_a = [0u8; 16];
-        let mut type_b = [0u8; 16];
-        type_a.copy_from_slice(&entries[off_a..off_a + 16]);
-        type_b.copy_from_slice(&entries[off_b..off_b + 16]);
-        if type_a != type_b {
-            entries[off_a..off_a + 16].copy_from_slice(&type_b);
-            entries[off_b..off_b + 16].copy_from_slice(&type_a);
+        // with distinct type GUIDs and we are changing from the opposite slot.
+        if swap_type_guids {
+            let mut type_target = [0u8; 16];
+            let mut type_other = [0u8; 16];
+            type_target.copy_from_slice(&entries[off_target..off_target + 16]);
+            type_other.copy_from_slice(&entries[off_other..off_other + 16]);
+            if type_target != type_other {
+                entries[off_target..off_target + 16].copy_from_slice(&type_other);
+                entries[off_other..off_other + 16].copy_from_slice(&type_target);
+            }
         }
 
-        let attr_a = read_u64_le(entries, off_a + 48)?;
-        let attr_b = read_u64_le(entries, off_b + 48)?;
-        if base == "boot" || (attr_a & GPT_ATTR_ACTIVE_BIT) != 0 {
-            let new_attr_b = (attr_b & !GPT_ATTR_AB_BYTE_MASK) | GPT_ATTR_SLOT_B_ACTIVE_BITS;
-            let new_attr_a =
-                (attr_a & !GPT_ATTR_ACTIVE_BIT & !GPT_ATTR_PRIORITY_MASK) | (2u64 << 48);
-            write_u64_le(entries, off_a + 48, new_attr_a)?;
-            write_u64_le(entries, off_b + 48, new_attr_b)?;
+        let attr_target = read_u64_le(entries, off_target + 48)?;
+        let attr_other = read_u64_le(entries, off_other + 48)?;
+        if base == "boot"
+            || (attr_other & GPT_ATTR_ACTIVE_BIT) != 0
+            || (attr_target & GPT_ATTR_ACTIVE_BIT) != 0
+        {
+            let new_attr_target =
+                (attr_target & !GPT_ATTR_AB_BYTE_MASK) | GPT_ATTR_SLOT_ACTIVE_BITS;
+            let new_attr_other =
+                (attr_other & !GPT_ATTR_ACTIVE_BIT & !GPT_ATTR_PRIORITY_MASK) | (2u64 << 48);
+            write_u64_le(entries, off_target + 48, new_attr_target)?;
+            write_u64_le(entries, off_other + 48, new_attr_other)?;
         }
     }
 
@@ -404,6 +454,18 @@ pub(super) fn populate_super_slot_b_metadata(buf: &mut [u8]) -> Result<bool> {
     Ok(true)
 }
 
+struct LunGpt {
+    lun: u8,
+    primary_header: Vec<u8>,
+    backup_header: Vec<u8>,
+    entries: Vec<u8>,
+    primary_entry_lba: u64,
+    backup_lba: u64,
+    backup_entry_lba: u64,
+    num_entries: u32,
+    entry_size: u32,
+}
+
 impl EdlSession {
     fn write_raw_sectors(
         &mut self,
@@ -431,14 +493,19 @@ impl EdlSession {
         .map_err(|e| EdlError::Session(format!("Write {label} on LUN {lun} failed: {e}")))
     }
 
-    /// Update primary and backup GPT headers/entries on `luns` so `_b` is
-    /// marked active and bootable.
-    pub(super) fn activate_gpt_slot_b_for_luns(&mut self, luns: &[u8]) -> Result<()> {
+    /// Update primary and backup GPT headers/entries on `luns` so `target`
+    /// (`_a` or `_b`) is marked active and bootable.
+    pub(super) fn activate_gpt_slot_for_luns(
+        &mut self,
+        target: FlashSlot,
+        luns: &[u8],
+    ) -> Result<usize> {
         let sector_size = self.dev.fh_config().storage_sector_size;
         if sector_size == 0 {
             return Err(EdlError::Session("storage sector size is zero".into()));
         }
         let unique_luns: BTreeSet<u8> = luns.iter().copied().collect();
+        let mut scanned = Vec::new();
         for lun in unique_luns {
             let mut primary_cursor = Cursor::new(Vec::<u8>::new());
             if qdl::firehose_read_storage(&mut self.dev, &mut primary_cursor, 1, 0, lun, 1).is_err()
@@ -495,23 +562,101 @@ impl EdlSession {
             }
             let backup_entry_lba = read_u64_le(&backup_header, 72)?;
 
-            if !activate_slot_b_in_gpt_tables(
-                &mut primary_header,
-                &mut backup_header,
-                &mut entries,
+            scanned.push(LunGpt {
+                lun,
+                primary_header,
+                backup_header,
+                entries,
+                primary_entry_lba,
+                backup_lba,
+                backup_entry_lba,
                 num_entries,
                 entry_size,
+            });
+        }
+
+        let mut detected_active = None;
+        for item in &scanned {
+            let detected = detect_active_slot_in_gpt_entries(
+                &item.entries,
+                item.num_entries,
+                item.entry_size,
+            )?;
+            if let Some(slot) = detected {
+                detected_active = Some(slot);
+                break;
+            }
+        }
+        let swap_type_guids = match detected_active {
+            Some(current) => current != target,
+            None => target == FlashSlot::B,
+        };
+
+        let mut updated = 0usize;
+        for mut item in scanned {
+            if !activate_slot_in_gpt_tables(
+                &mut item.primary_header,
+                &mut item.backup_header,
+                &mut item.entries,
+                item.num_entries,
+                item.entry_size,
+                target,
+                swap_type_guids,
             )? {
                 continue;
             }
 
-            self.write_raw_sectors("PrimaryGPTHeader", lun, 1, &primary_header)?;
-            self.write_raw_sectors("PrimaryGPTEntries", lun, primary_entry_lba, &entries)?;
-            self.write_raw_sectors("BackupGPTEntries", lun, backup_entry_lba, &entries)?;
-            self.write_raw_sectors("BackupGPTHeader", lun, backup_lba, &backup_header)?;
-            live_tr!("Flash", "live_flash_slot_b_gpt_updated", lun = lun);
+            self.write_raw_sectors("PrimaryGPTHeader", item.lun, 1, &item.primary_header)?;
+            self.write_raw_sectors(
+                "PrimaryGPTEntries",
+                item.lun,
+                item.primary_entry_lba,
+                &item.entries,
+            )?;
+            self.write_raw_sectors(
+                "BackupGPTEntries",
+                item.lun,
+                item.backup_entry_lba,
+                &item.entries,
+            )?;
+            self.write_raw_sectors(
+                "BackupGPTHeader",
+                item.lun,
+                item.backup_lba,
+                &item.backup_header,
+            )?;
+            updated += 1;
+            match target {
+                FlashSlot::A => {
+                    live_tr!("EDL", "live_edl_slot_a_gpt_updated", lun = item.lun);
+                }
+                FlashSlot::B => {
+                    live_tr!("Flash", "live_flash_slot_b_gpt_updated", lun = item.lun);
+                }
+            }
         }
+        Ok(updated)
+    }
+
+    /// Update primary and backup GPT headers/entries on `luns` so `_b` is
+    /// marked active and bootable.
+    pub(super) fn activate_gpt_slot_b_for_luns(&mut self, luns: &[u8]) -> Result<()> {
+        self.activate_gpt_slot_for_luns(FlashSlot::B, luns)?;
         Ok(())
+    }
+
+    /// Switch the device's active A/B boot slot over EDL by updating GPT
+    /// slot attributes/type GUIDs across UFS LUNs 0..=5 and setting the
+    /// bootable UFS LUN (`1` for `xbl_a`, `2` for `xbl_b`).
+    pub fn switch_active_slot(&mut self, target: FlashSlot) -> Result<()> {
+        const ALL_UFS_LUNS: [u8; 6] = [0, 1, 2, 3, 4, 5];
+        let updated = self.activate_gpt_slot_for_luns(target, &ALL_UFS_LUNS)?;
+        if updated == 0 {
+            return Err(EdlError::Session(
+                "no A/B partition pairs found in device GPT".into(),
+            ));
+        }
+        self.set_active_slot(target)
     }
 
     /// Populate `super` LP metadata slot 1 (`_b`) on LUN 0 when a flashed
@@ -645,12 +790,14 @@ mod tests {
         let mut backup_hdr = raw[backup_lba * sector_size..(backup_lba + 1) * sector_size].to_vec();
         let mut entries = raw[entries_start..entries_start + entries_len].to_vec();
 
-        let updated = activate_slot_b_in_gpt_tables(
+        let updated = activate_slot_in_gpt_tables(
             &mut primary_hdr,
             &mut backup_hdr,
             &mut entries,
             num_entries,
             entry_size,
+            FlashSlot::B,
+            true,
         )
         .unwrap();
         assert!(updated);
@@ -673,9 +820,147 @@ mod tests {
         assert_eq!(reparsed[1].attribute_bits & GPT_ATTR_ACTIVE_BIT, 0);
         assert_eq!(
             reparsed[2].attribute_bits & GPT_ATTR_AB_BYTE_MASK,
-            GPT_ATTR_SLOT_B_ACTIVE_BITS
+            GPT_ATTR_SLOT_ACTIVE_BITS
         );
         assert_eq!(reparsed[3].attribute_bits, 0);
+    }
+
+    #[test]
+    fn switch_slot_bidirectional_and_idempotent_preserves_type_guids() {
+        let sector_size = 4096usize;
+        let mut disk = Cursor::new(vec![0u8; sector_size * 64]);
+        let mut gpt = gptman::GPT::new_from(&mut disk, sector_size as u64, [0x22; 16]).unwrap();
+
+        let type_a = [0xAA; 16];
+        let type_b = [0xBB; 16];
+        let abl_a = [0x11; 16];
+        let abl_b = [0x22; 16];
+        gpt[1] = gptman::GPTPartitionEntry {
+            partition_type_guid: type_a,
+            unique_partition_guid: [1; 16],
+            starting_lba: 10,
+            ending_lba: 19,
+            attribute_bits: (3u64 << 48) | (1u64 << 50) | (7u64 << 51) | (1u64 << 54),
+            partition_name: "boot_a".into(),
+        };
+        gpt[2] = gptman::GPTPartitionEntry {
+            partition_type_guid: type_b,
+            unique_partition_guid: [2; 16],
+            starting_lba: 20,
+            ending_lba: 29,
+            attribute_bits: 0,
+            partition_name: "boot_b".into(),
+        };
+        gpt[3] = gptman::GPTPartitionEntry {
+            partition_type_guid: abl_a,
+            unique_partition_guid: [3; 16],
+            starting_lba: 30,
+            ending_lba: 34,
+            attribute_bits: 0,
+            partition_name: "abl_a".into(),
+        };
+        gpt[4] = gptman::GPTPartitionEntry {
+            partition_type_guid: abl_b,
+            unique_partition_guid: [4; 16],
+            starting_lba: 35,
+            ending_lba: 39,
+            attribute_bits: 0,
+            partition_name: "abl_b".into(),
+        };
+        gpt.write_into(&mut disk).unwrap();
+
+        let mut raw = disk.into_inner();
+        let mut primary_hdr = raw[sector_size..sector_size * 2].to_vec();
+        let backup_lba = read_u64_le(&primary_hdr, 32).unwrap() as usize;
+        let entries_start = (read_u64_le(&primary_hdr, 72).unwrap() as usize) * sector_size;
+        let num_entries = read_u32_le(&primary_hdr, 80).unwrap();
+        let entry_size = read_u32_le(&primary_hdr, 84).unwrap();
+        let entries_len = (num_entries as usize) * (entry_size as usize);
+        let mut backup_hdr = raw[backup_lba * sector_size..(backup_lba + 1) * sector_size].to_vec();
+        let mut entries = raw[entries_start..entries_start + entries_len].to_vec();
+
+        assert_eq!(
+            detect_active_slot_in_gpt_entries(&entries, num_entries, entry_size).unwrap(),
+            Some(FlashSlot::A)
+        );
+
+        // A -> B (swap_type_guids = true)
+        assert!(
+            activate_slot_in_gpt_tables(
+                &mut primary_hdr,
+                &mut backup_hdr,
+                &mut entries,
+                num_entries,
+                entry_size,
+                FlashSlot::B,
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            detect_active_slot_in_gpt_entries(&entries, num_entries, entry_size).unwrap(),
+            Some(FlashSlot::B)
+        );
+
+        // Re-run B -> B (detected == Some(B) => swap_type_guids = false)
+        assert!(
+            activate_slot_in_gpt_tables(
+                &mut primary_hdr,
+                &mut backup_hdr,
+                &mut entries,
+                num_entries,
+                entry_size,
+                FlashSlot::B,
+                false,
+            )
+            .unwrap()
+        );
+        let off_boot_b = entry_size as usize;
+        let off_abl_b = 3 * (entry_size as usize);
+        assert_eq!(&entries[off_boot_b..off_boot_b + 16], &type_a);
+        assert_eq!(&entries[off_abl_b..off_abl_b + 16], &abl_a);
+        assert_eq!(
+            detect_active_slot_in_gpt_entries(&entries, num_entries, entry_size).unwrap(),
+            Some(FlashSlot::B)
+        );
+
+        // B -> A (detected == Some(B) => swap_type_guids = true)
+        assert!(
+            activate_slot_in_gpt_tables(
+                &mut primary_hdr,
+                &mut backup_hdr,
+                &mut entries,
+                num_entries,
+                entry_size,
+                FlashSlot::A,
+                true,
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            detect_active_slot_in_gpt_entries(&entries, num_entries, entry_size).unwrap(),
+            Some(FlashSlot::A)
+        );
+
+        raw[sector_size..sector_size * 2].copy_from_slice(&primary_hdr);
+        raw[entries_start..entries_start + entries_len].copy_from_slice(&entries);
+        let backup_entry_lba = u64::from_le_bytes(backup_hdr[72..80].try_into().unwrap()) as usize;
+        raw[backup_entry_lba * sector_size..backup_entry_lba * sector_size + entries_len]
+            .copy_from_slice(&entries);
+        raw[backup_lba * sector_size..(backup_lba + 1) * sector_size].copy_from_slice(&backup_hdr);
+
+        let mut verify_cursor = Cursor::new(raw);
+        verify_cursor.set_position(sector_size as u64);
+        let reparsed = gptman::GPT::read_from(&mut verify_cursor, sector_size as u64).unwrap();
+        assert_eq!(reparsed[1].partition_type_guid, type_a);
+        assert_eq!(reparsed[2].partition_type_guid, type_b);
+        assert_eq!(reparsed[3].partition_type_guid, abl_a);
+        assert_eq!(reparsed[4].partition_type_guid, abl_b);
+        assert_eq!(
+            reparsed[1].attribute_bits & GPT_ATTR_AB_BYTE_MASK,
+            GPT_ATTR_SLOT_ACTIVE_BITS
+        );
+        assert_eq!(reparsed[2].attribute_bits & GPT_ATTR_ACTIVE_BIT, 0);
     }
 
     #[test]

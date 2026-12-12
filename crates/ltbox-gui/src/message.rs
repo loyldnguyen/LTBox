@@ -547,6 +547,7 @@ pub(crate) enum AdbToolsMsg {
     PushFilesDone(Result<usize, String>),
     ToggleRebootAfterSwitch(bool),
     SwitchSlot(ltbox_device::edl::FlashSlot),
+    SwitchSlotWithLoader(ltbox_device::edl::FlashSlot, Option<String>),
     SwitchSlotDone(Result<ltbox_device::edl::FlashSlot, String>),
 }
 

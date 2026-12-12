@@ -1,7 +1,7 @@
 //! Off-UI-thread workers for ADB Tools: `scrcpy` auto-discovery/download/launch,
 //! Android key injection, APK installation, `/sdcard/Download` file push, and A/B slot switch.
 
-use crate::{AndroidKey, ConnectionStatus};
+use crate::{AndroidKey, ConnectionStatus, ensure_edl, open_edl_session};
 use ltbox_core::{i18n::tr, live_tr, tr_args};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -146,7 +146,9 @@ pub(crate) fn resolve_adb_for_scrcpy(scrcpy_bin: Option<&Path>) -> Option<PathBu
             }
         }
         if let Some(home) = dirs::home_dir() {
-            let sdk_adb = home.join("Library/Android/sdk/platform-tools").join(&adb_name);
+            let sdk_adb = home
+                .join("Library/Android/sdk/platform-tools")
+                .join(&adb_name);
             if sdk_adb.is_file() {
                 return Some(sdk_adb);
             }
@@ -251,7 +253,11 @@ pub(crate) fn download_scrcpy_worker() -> Result<String, String> {
         .latest_release_asset_where(|n| n.starts_with(prefix) && n.ends_with(suffix))
         .map_err(|e| tr_args!("err_adbtools_scrcpy_download_failed", error = e.to_string()))?;
 
-    live_tr!("ADBTools", "live_adbtools_downloading_scrcpy", name = asset_name);
+    live_tr!(
+        "ADBTools",
+        "live_adbtools_downloading_scrcpy",
+        name = asset_name
+    );
 
     let root = scrcpy_cache_dir();
     let archive_path = root.join(&asset_name);
@@ -464,8 +470,12 @@ pub(crate) fn install_apks_worker(
         let res = if let Some(mgr) = adb.as_mut() {
             mgr.install(raw).map_err(|e| e.to_string())
         } else {
-            run_adb_cli(adb_bin.as_deref(), serial.as_deref(), &["install", "-r", raw])
-                .map(|_| ())
+            run_adb_cli(
+                adb_bin.as_deref(),
+                serial.as_deref(),
+                &["install", "-r", raw],
+            )
+            .map(|_| ())
         };
         if let Err(e) = res {
             let err = tr_args!("err_adbtools_install_apk_failed", name = name, error = e);
@@ -542,8 +552,12 @@ pub(crate) fn push_files_worker(
         let res = if let Some(mgr) = adb.as_mut() {
             mgr.push_file(local, &remote).map_err(|e| e.to_string())
         } else {
-            run_adb_cli(adb_bin.as_deref(), serial.as_deref(), &["push", raw, &remote])
-                .map(|_| ())
+            run_adb_cli(
+                adb_bin.as_deref(),
+                serial.as_deref(),
+                &["push", raw, &remote],
+            )
+            .map(|_| ())
         };
         if let Err(e) = res {
             return Err(tr_args!("err_adbtools_push_failed", name = name, error = e));
@@ -555,16 +569,21 @@ pub(crate) fn push_files_worker(
         if let Some(mgr) = adb.as_mut() {
             let _ = mgr.shell(&media_cmd);
         } else {
-            let _ = run_adb_cli(adb_bin.as_deref(), serial.as_deref(), &["shell", &media_cmd]);
+            let _ = run_adb_cli(
+                adb_bin.as_deref(),
+                serial.as_deref(),
+                &["shell", &media_cmd],
+            );
         }
         live_tr!("ADBTools", "live_adbtools_file_pushed", name = name);
     }
     Ok(paths.len())
 }
 
-/// Switch the active A/B slot (`slot_a` <-> `slot_b`) via Fastboot without reflashing.
-pub(crate) fn switch_slot_worker(
+/// Switch the active A/B slot (`slot_a` <-> `slot_b`) via EDL without reflashing.
+pub(crate) fn switch_slot_edl_worker(
     conn: ConnectionStatus,
+    loader: PathBuf,
     target: ltbox_device::edl::FlashSlot,
     reboot_after: bool,
 ) -> Result<ltbox_device::edl::FlashSlot, String> {
@@ -574,33 +593,38 @@ pub(crate) fn switch_slot_worker(
     };
     live_tr!("ADBTools", "live_adbtools_switching_slot", slot = slot_name);
 
-    let mut fb = match conn {
-        ConnectionStatus::Adb | ConnectionStatus::AdbRecovery => {
-            let mut adb = ltbox_device::adb::AdbManager::new();
-            if !adb.check_device().unwrap_or(false) {
-                return Err(tr("err_no_adb_device_replug"));
-            }
-            adb.reboot("bootloader")
-                .map_err(|e| tr_args!("err_reboot_adb_failed", error = e))?;
-            drop(adb);
-            std::thread::sleep(Duration::from_secs(1));
-            ltbox_device::fastboot::FastbootDevice::wait_for_device_within(Duration::from_secs(60))
-                .map_err(|e| tr_args!("err_fastboot_open_failed", error = e))?
-        }
-        ConnectionStatus::Fastboot => ltbox_device::fastboot::FastbootDevice::open()
-            .map_err(|e| tr_args!("err_fastboot_open_failed", error = e))?,
-        _ => return Err(tr("err_adbtools_slot_needs_adb_or_fastboot")),
-    };
+    if !matches!(
+        conn,
+        ConnectionStatus::Adb
+            | ConnectionStatus::AdbRecovery
+            | ConnectionStatus::Fastboot
+            | ConnectionStatus::Edl
+    ) {
+        return Err(tr("err_adbtools_slot_needs_device"));
+    }
 
-    let cmd_name = format!("set_active{}", target.suffix());
-    fb.set_active_slot(target)
-        .map_err(|e| tr_args!("err_fastboot_command_failed", command = cmd_name, error = e))?;
+    ensure_edl(conn, "ADBTools").map_err(|()| tr("err_edl_transition_failed"))?;
+    if !matches!(conn, ConnectionStatus::Edl) {
+        std::thread::sleep(Duration::from_secs(2));
+    }
+
+    let mut session = open_edl_session(&loader)?;
+    session.switch_active_slot(target).map_err(|e| {
+        tr_args!(
+            "err_adbtools_slot_switch_failed",
+            slot = slot_name,
+            error = e.to_string()
+        )
+    })?;
     live_tr!("ADBTools", "live_adbtools_slot_switched", slot = slot_name);
 
     if reboot_after {
-        fb.reboot()
-            .map_err(|e| tr_args!("err_fastboot_command_failed", command = "reboot", error = e))?;
         live_tr!("ADBTools", "live_adbtools_slot_rebooting");
+        session.reset_tolerant();
+    } else {
+        session
+            .reset_to_edl()
+            .map_err(|e| tr_args!("err_reboot_edl_reset_failed", error = e))?;
     }
     Ok(target)
 }

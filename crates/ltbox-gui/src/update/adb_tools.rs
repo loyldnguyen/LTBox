@@ -12,6 +12,33 @@ fn push_unique_paths(target: &mut Vec<String>, picked: Vec<String>) {
             target.push(path);
         }
     }
+
+    fn start_edl_slot_switch(
+        &mut self,
+        slot: ltbox_device::edl::FlashSlot,
+        loader: PathBuf,
+    ) -> Task<Message> {
+        if !loader.exists() {
+            let err = tr_args!("err_loader_missing", path = loader.display());
+            self.error_msg = Some(err);
+            return Task::none();
+        }
+        let conn = self.device.connection;
+        let reboot_after = self.adb_tools.reboot_after_slot_switch;
+        self.adb_tools.status_notice = None;
+        self.error_msg = None;
+        self.begin_op(View::AdbTools);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    switch_slot_edl_worker(conn, loader, slot, reboot_after)
+                })
+                .await
+                .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
+            },
+            |r| Message::AdbTools(AdbToolsMsg::SwitchSlotDone(r)),
+        )
+    }
 }
 
 impl App {
@@ -30,8 +57,8 @@ impl App {
     pub(crate) fn update_adb_tools(&mut self, msg: AdbToolsMsg) -> Task<Message> {
         match msg {
             AdbToolsMsg::PickScrcpyBinary => {
-                let spec = FilePickSpec::single();
-                pick_file_for(spec, &self.recents, |p| {
+                let spec = pickers::FilePickSpec::single();
+                pickers::pick_file_for(spec, &self.recent_paths, |p| {
                     Message::AdbTools(AdbToolsMsg::ScrcpyBinaryPicked(p))
                 })
             }
@@ -179,8 +206,8 @@ impl App {
                 Task::none()
             }
             AdbToolsMsg::PickApks => {
-                let spec = FilePickSpec::multi().with_filter("APK", &["apk"]);
-                pick_files_for(spec, &self.recents, |files| {
+                let spec = pickers::FilePickSpec::multi().with_filter("APK", &["apk"]);
+                pickers::pick_files_for(spec, &self.recent_paths, |files| {
                     Message::AdbTools(AdbToolsMsg::ApksPicked(files))
                 })
             }
@@ -232,10 +259,8 @@ impl App {
                         self.end_op();
                         self.flush_exec_done_log();
                         self.adb_tools.apk_files.clear();
-                        let notice = tr_args!(
-                            "adbtools_notice_apks_installed",
-                            count = count.to_string()
-                        );
+                        let notice =
+                            tr_args!("adbtools_notice_apks_installed", count = count.to_string());
                         self.adb_tools.status_notice = Some(notice);
                     }
                     Err(e) => {
@@ -246,8 +271,8 @@ impl App {
                 Task::none()
             }
             AdbToolsMsg::PickPushFiles => {
-                let spec = FilePickSpec::multi();
-                pick_files_for(spec, &self.recents, |files| {
+                let spec = pickers::FilePickSpec::multi();
+                pickers::pick_files_for(spec, &self.recent_paths, |files| {
                     Message::AdbTools(AdbToolsMsg::PushFilesPicked(files))
                 })
             }
@@ -299,10 +324,8 @@ impl App {
                         self.end_op();
                         self.flush_exec_done_log();
                         self.adb_tools.push_files.clear();
-                        let notice = tr_args!(
-                            "adbtools_notice_files_pushed",
-                            count = count.to_string()
-                        );
+                        let notice =
+                            tr_args!("adbtools_notice_files_pushed", count = count.to_string());
                         self.adb_tools.status_notice = Some(notice);
                     }
                     Err(e) => {
@@ -326,24 +349,33 @@ impl App {
                     ConnectionStatus::Adb
                         | ConnectionStatus::AdbRecovery
                         | ConnectionStatus::Fastboot
+                        | ConnectionStatus::Edl
                 ) {
-                    self.error_msg =
-                        Some(self.t("err_adbtools_slot_needs_adb_or_fastboot").to_string());
+                    let err = self.t("err_adbtools_slot_needs_device").to_string();
+                    self.error_msg = Some(err);
                     return Task::none();
                 }
-                let reboot_after = self.adb_tools.reboot_after_slot_switch;
-                self.adb_tools.status_notice = None;
-                self.begin_op(View::AdbTools);
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            switch_slot_worker(conn, slot, reboot_after)
-                        })
-                        .await
-                        .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
-                    },
-                    |r| Message::AdbTools(AdbToolsMsg::SwitchSlotDone(r)),
-                )
+                if let Some(remembered) = self.remembered_loader_for_model()
+                    && let Ok(resolved) = self.resolve_loader_input(&remembered)
+                {
+                    return self.start_edl_slot_switch(slot, PathBuf::from(resolved));
+                }
+                self.pick_loader(move |path| {
+                    Message::AdbTools(AdbToolsMsg::SwitchSlotWithLoader(slot, path))
+                })
+            }
+            AdbToolsMsg::SwitchSlotWithLoader(slot, path) => {
+                let Some(loader_input) = path else {
+                    return Task::none();
+                };
+                let loader = match self.resolve_loader_input(&loader_input) {
+                    Ok(p) => PathBuf::from(p),
+                    Err(msg) => {
+                        self.error_msg = Some(msg);
+                        return Task::none();
+                    }
+                };
+                self.start_edl_slot_switch(slot, loader)
             }
             AdbToolsMsg::SwitchSlotDone(res) => {
                 match res {
@@ -366,5 +398,32 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    fn start_edl_slot_switch(
+        &mut self,
+        slot: ltbox_device::edl::FlashSlot,
+        loader: PathBuf,
+    ) -> Task<Message> {
+        if !loader.exists() {
+            let err = tr_args!("err_loader_missing", path = loader.display());
+            self.error_msg = Some(err);
+            return Task::none();
+        }
+        let conn = self.device.connection;
+        let reboot_after = self.adb_tools.reboot_after_slot_switch;
+        self.adb_tools.status_notice = None;
+        self.error_msg = None;
+        self.begin_op(View::AdbTools);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    switch_slot_edl_worker(conn, loader, slot, reboot_after)
+                })
+                .await
+                .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
+            },
+            |r| Message::AdbTools(AdbToolsMsg::SwitchSlotDone(r)),
+        )
     }
 }

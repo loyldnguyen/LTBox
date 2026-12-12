@@ -139,9 +139,7 @@ impl App {
             View::Unroot => self.unroot.is_in_exec(),
             View::KonaBess => self.konabess.is_in_exec(),
             View::Advanced => self.advanced_inline_exec_surface_active(),
-            View::Dashboard | View::Reboot | View::AdbTools | View::Settings | View::About => {
-                false
-            }
+            View::Dashboard | View::Reboot | View::AdbTools | View::Settings | View::About => false,
         }
     }
 

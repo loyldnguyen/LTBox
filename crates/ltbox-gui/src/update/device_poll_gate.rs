@@ -157,6 +157,7 @@ pub(super) fn defers_message(app: &App, message: &Message) -> bool {
                         | AdbToolsMsg::InstallApks
                         | AdbToolsMsg::PushFiles
                         | AdbToolsMsg::SwitchSlot(_)
+                        | AdbToolsMsg::SwitchSlotWithLoader(..)
                 )
                 | Message::Settings(SettingsMsg::SetQcomDriverMode(_))
         ),
