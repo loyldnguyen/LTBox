@@ -113,11 +113,13 @@ fn update_gpt_header_crcs(header: &mut [u8], entries_crc: u32) -> Result<()> {
     Ok(())
 }
 
-fn collect_ab_pairs(
-    entries: &[u8],
-    num_entries: u32,
-    entry_size: u32,
-) -> Result<(usize, usize, Vec<(String, usize, usize)>)> {
+struct GptAbPairs {
+    entry_sz: usize,
+    total_entries_bytes: usize,
+    matched: Vec<(String, usize, usize)>,
+}
+
+fn collect_ab_pairs(entries: &[u8], num_entries: u32, entry_size: u32) -> Result<GptAbPairs> {
     let entry_sz = entry_size as usize;
     if entry_sz < GPT_MIN_ENTRY_SIZE {
         return Err(EdlError::Session(format!(
@@ -156,7 +158,11 @@ fn collect_ab_pairs(
         .filter_map(|(base, (a, b))| Some((base, a?, b?)))
         .collect();
     matched.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok((entry_sz, total_entries_bytes, matched))
+    Ok(GptAbPairs {
+        entry_sz,
+        total_entries_bytes,
+        matched,
+    })
 }
 
 fn detect_active_slot_in_gpt_entries(
@@ -164,11 +170,11 @@ fn detect_active_slot_in_gpt_entries(
     num_entries: u32,
     entry_size: u32,
 ) -> Result<Option<FlashSlot>> {
-    let (entry_sz, _, matched_pairs) = collect_ab_pairs(entries, num_entries, entry_size)?;
+    let pairs = collect_ab_pairs(entries, num_entries, entry_size)?;
     let mut fallback = None;
-    for (base, idx_a, idx_b) in matched_pairs {
-        let attr_a = read_u64_le(entries, idx_a * entry_sz + 48)?;
-        let attr_b = read_u64_le(entries, idx_b * entry_sz + 48)?;
+    for (base, idx_a, idx_b) in pairs.matched {
+        let attr_a = read_u64_le(entries, idx_a * pairs.entry_sz + 48)?;
+        let attr_b = read_u64_le(entries, idx_b * pairs.entry_sz + 48)?;
         let active_a = (attr_a & GPT_ATTR_ACTIVE_BIT) != 0;
         let active_b = (attr_b & GPT_ATTR_ACTIVE_BIT) != 0;
         let detected = match (active_a, active_b) {
@@ -202,16 +208,15 @@ pub(super) fn activate_slot_in_gpt_tables(
     target: FlashSlot,
     swap_type_guids: bool,
 ) -> Result<bool> {
-    let (entry_sz, total_entries_bytes, matched_pairs) =
-        collect_ab_pairs(entries, num_entries, entry_size)?;
-    if matched_pairs.is_empty() {
+    let pairs = collect_ab_pairs(entries, num_entries, entry_size)?;
+    if pairs.matched.is_empty() {
         return Ok(false);
     }
 
-    for (base, idx_a, idx_b) in matched_pairs {
+    for (base, idx_a, idx_b) in pairs.matched {
         let (off_target, off_other) = match target {
-            FlashSlot::A => (idx_a * entry_sz, idx_b * entry_sz),
-            FlashSlot::B => (idx_b * entry_sz, idx_a * entry_sz),
+            FlashSlot::A => (idx_a * pairs.entry_sz, idx_b * pairs.entry_sz),
+            FlashSlot::B => (idx_b * pairs.entry_sz, idx_a * pairs.entry_sz),
         };
 
         // Swap partition type GUIDs if Qualcomm marked active/inactive slots
@@ -242,7 +247,7 @@ pub(super) fn activate_slot_in_gpt_tables(
         }
     }
 
-    let entries_crc = crc32_ieee(&entries[..total_entries_bytes]);
+    let entries_crc = crc32_ieee(&entries[..pairs.total_entries_bytes]);
     update_gpt_header_crcs(primary_header, entries_crc)?;
     update_gpt_header_crcs(backup_header, entries_crc)?;
     Ok(true)

@@ -12,33 +12,6 @@ fn push_unique_paths(target: &mut Vec<String>, picked: Vec<String>) {
             target.push(path);
         }
     }
-
-    fn start_edl_slot_switch(
-        &mut self,
-        slot: ltbox_device::edl::FlashSlot,
-        loader: PathBuf,
-    ) -> Task<Message> {
-        if !loader.exists() {
-            let err = tr_args!("err_loader_missing", path = loader.display());
-            self.error_msg = Some(err);
-            return Task::none();
-        }
-        let conn = self.device.connection;
-        let reboot_after = self.adb_tools.reboot_after_slot_switch;
-        self.adb_tools.status_notice = None;
-        self.error_msg = None;
-        self.begin_op(View::AdbTools);
-        Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    switch_slot_edl_worker(conn, loader, slot, reboot_after)
-                })
-                .await
-                .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
-            },
-            |r| Message::AdbTools(AdbToolsMsg::SwitchSlotDone(r)),
-        )
-    }
 }
 
 impl App {
