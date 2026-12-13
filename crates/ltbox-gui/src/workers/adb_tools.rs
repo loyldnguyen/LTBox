@@ -3,8 +3,9 @@
 
 use crate::{AndroidKey, ConnectionStatus, ensure_edl, open_edl_session};
 use ltbox_core::{i18n::tr, live_tr, tr_args};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -294,15 +295,257 @@ pub(crate) fn download_scrcpy_worker() -> Result<String, String> {
     Ok(path_str)
 }
 
+fn merge_env_paths(prepend: &[PathBuf], existing: Option<&OsStr>) -> Option<OsString> {
+    let mut combined: Vec<PathBuf> = Vec::new();
+    for entry in prepend {
+        if !entry.as_os_str().is_empty() && !combined.contains(entry) {
+            combined.push(entry.clone());
+        }
+    }
+    if let Some(raw) = existing {
+        for entry in std::env::split_paths(raw) {
+            if !entry.as_os_str().is_empty() && !combined.contains(&entry) {
+                combined.push(entry);
+            }
+        }
+    }
+    std::env::join_paths(combined).ok()
+}
+
+fn configure_adb_env(cmd: &mut Command, adb_bin: Option<&Path>) {
+    let mut path_entries = Vec::new();
+    if let Some(adb) = adb_bin {
+        cmd.env("ADB", adb);
+        if let Some(dir) = adb.parent() {
+            path_entries.push(dir.to_path_buf());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let path = PathBuf::from(dir);
+        if path.is_dir() {
+            path_entries.push(path);
+        }
+    }
+    if !path_entries.is_empty() {
+        let joined = merge_env_paths(&path_entries, std::env::var_os("PATH").as_deref());
+        if let Some(path_val) = joined {
+            cmd.env("PATH", path_val);
+        }
+    }
+
+    let key_path = ltbox_core::app_paths::adb_key_path();
+    if key_path.is_file() {
+        let vendor = merge_env_paths(&[key_path], std::env::var_os("ADB_VENDOR_KEYS").as_deref());
+        if let Some(keys) = vendor {
+            cmd.env("ADB_VENDOR_KEYS", keys);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AdbDeviceProbe {
+    Ready(String),
+    Unauthorized(String),
+    Empty,
+}
+
+fn parse_adb_devices_output(output: &str) -> Vec<(String, String)> {
+    let mut devices = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("List of devices")
+            || trimmed.starts_with('*')
+        {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        if let (Some(serial), Some(state)) = (parts.next(), parts.next()) {
+            devices.push((serial.to_string(), state.to_string()));
+        }
+    }
+    devices
+}
+
+fn clean_non_empty(value: Option<&str>) -> Option<String> {
+    let trimmed = value?.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn find_serial_with_state(
+    entries: &[(String, String)],
+    wanted: Option<&str>,
+    target_state: &str,
+) -> Option<String> {
+    let serial = wanted?;
+    for (candidate, state) in entries {
+        if candidate == serial && state == target_state {
+            return Some(candidate.clone());
+        }
+    }
+    None
+}
+
+fn select_adb_device_serial(
+    entries: &[(String, String)],
+    preferred: Option<&str>,
+) -> AdbDeviceProbe {
+    let wanted = clean_non_empty(preferred);
+    if let Some(found) = find_serial_with_state(entries, wanted.as_deref(), "device") {
+        return AdbDeviceProbe::Ready(found);
+    }
+
+    let mut online: Vec<&str> = Vec::new();
+    for (serial, state) in entries {
+        if state == "device" {
+            online.push(serial.as_str());
+        }
+    }
+    if online.len() == 1 {
+        return AdbDeviceProbe::Ready(online[0].to_string());
+    }
+
+    if let Some(found) = find_serial_with_state(entries, wanted.as_deref(), "unauthorized") {
+        return AdbDeviceProbe::Unauthorized(found);
+    }
+    for (candidate, state) in entries {
+        if state == "unauthorized" {
+            return AdbDeviceProbe::Unauthorized(candidate.clone());
+        }
+    }
+    if let Some(first) = online.first() {
+        return AdbDeviceProbe::Ready((*first).to_string());
+    }
+    AdbDeviceProbe::Empty
+}
+
+fn prepare_adb_for_scrcpy(
+    adb_bin: Option<&Path>,
+    preferred: Option<&str>,
+) -> Result<Option<String>, String> {
+    let fallback = clean_non_empty(preferred);
+    let Some(adb) = adb_bin else {
+        return Ok(fallback);
+    };
+
+    if ltbox_device::adb::adb_server_running() {
+        let _ = ltbox_device::adb::kill_adb_server();
+        std::thread::sleep(Duration::from_millis(300));
+    } else {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let mut start = hidden_command(adb);
+    configure_adb_env(&mut start, Some(adb));
+    start.arg("start-server");
+    let _ = start.output();
+
+    let mut last_unauth: Option<String> = None;
+    for _ in 0..10 {
+        let mut cmd = hidden_command(adb);
+        configure_adb_env(&mut cmd, Some(adb));
+        cmd.arg("devices");
+        if let Ok(output) = cmd.output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let entries = parse_adb_devices_output(&stdout);
+            match select_adb_device_serial(&entries, preferred) {
+                AdbDeviceProbe::Ready(serial) => {
+                    ltbox_core::live_debug!("[ADBTools] adb device ready for scrcpy: {serial}");
+                    return Ok(Some(serial));
+                }
+                AdbDeviceProbe::Unauthorized(serial) => {
+                    last_unauth = Some(serial);
+                }
+                AdbDeviceProbe::Empty => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+
+    if let Some(serial) = last_unauth {
+        return Err(tr_args!(
+            "err_adbtools_scrcpy_launch_failed",
+            error = format!("device {serial} is unauthorized; allow USB debugging on the device")
+        ));
+    }
+    Ok(fallback)
+}
+
+type LogReaderHandle = std::thread::JoinHandle<Vec<String>>;
+
+fn spawn_log_reader<R: io::Read + Send + 'static>(stream: R) -> LogReaderHandle {
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stream);
+        let mut collected = Vec::new();
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            let trimmed = line.trim().to_string();
+            if !trimmed.is_empty() {
+                ltbox_core::live!("[scrcpy] {trimmed}");
+                collected.push(trimmed);
+            }
+        }
+        collected
+    })
+}
+
+fn summarize_scrcpy_lines(
+    stdout_lines: &[String],
+    stderr_lines: &[String],
+    status_text: &str,
+) -> String {
+    let source = if !stderr_lines.is_empty() {
+        stderr_lines
+    } else {
+        stdout_lines
+    };
+    let mut specific_errors: Vec<&str> = Vec::new();
+    for line in source {
+        if line.contains("ERROR:") && !line.contains("Server connection failed") {
+            specific_errors.push(line.as_str());
+        }
+    }
+    if !specific_errors.is_empty() {
+        let start = specific_errors.len().saturating_sub(3);
+        return specific_errors[start..].join(" | ");
+    }
+
+    let mut non_empty: Vec<&str> = Vec::new();
+    for line in source {
+        if !line.trim().is_empty() {
+            non_empty.push(line.as_str());
+        }
+    }
+    if non_empty.is_empty() {
+        return status_text.to_string();
+    }
+    let start = non_empty.len().saturating_sub(3);
+    non_empty[start..].join(" | ")
+}
+
 /// Run `scrcpy` until its window exits or `stop_requested` terminates it.
 pub(crate) fn run_scrcpy_worker(cfg: ScrcpyLaunchConfig) -> Result<(), String> {
     cfg.stop_requested.store(false, Ordering::Relaxed);
     live_tr!("ADBTools", "live_adbtools_scrcpy_starting");
 
+    let resolved_serial = prepare_adb_for_scrcpy(cfg.adb_bin.as_deref(), cfg.serial.as_deref())?;
+
     let mut cmd = hidden_command(&cfg.scrcpy_bin);
+    configure_adb_env(&mut cmd, cfg.adb_bin.as_deref());
+    if let Some(dir) = cfg.scrcpy_bin.parent() {
+        cmd.current_dir(dir);
+        let server = dir.join("scrcpy-server");
+        if server.is_file() {
+            cmd.env("SCRCPY_SERVER_PATH", &server);
+        }
+    }
     cmd.arg("--window-title").arg("LTBox - scrcpy");
-    if let Some(serial) = cfg.serial.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(serial) = resolved_serial.as_deref().filter(|s| !s.is_empty()) {
         cmd.arg("-s").arg(serial);
+    } else {
+        cmd.arg("-d");
     }
     if cfg.turn_screen_off {
         cmd.arg("--turn-screen-off");
@@ -313,22 +556,14 @@ pub(crate) fn run_scrcpy_worker(cfg: ScrcpyLaunchConfig) -> Result<(), String> {
     if cfg.no_audio {
         cmd.arg("--no-audio");
     }
-    if let Some(adb) = &cfg.adb_bin {
-        cmd.env("ADB", adb);
-    }
-    cmd.stdout(Stdio::null()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .map_err(|e| tr_args!("err_adbtools_scrcpy_launch_failed", error = e.to_string()))?;
 
-    let stderr_handle = child.stderr.take().map(|mut stderr| {
-        std::thread::spawn(move || {
-            let mut out = String::new();
-            let _ = stderr.read_to_string(&mut out);
-            out
-        })
-    });
+    let stdout_handle = child.stdout.take().map(spawn_log_reader);
+    let stderr_handle = child.stderr.take().map(spawn_log_reader);
 
     if let Ok(mut guard) = cfg.child_slot.lock() {
         *guard = Some(child);
@@ -355,7 +590,10 @@ pub(crate) fn run_scrcpy_worker(cfg: ScrcpyLaunchConfig) -> Result<(), String> {
         }
     };
 
-    let stderr_text = stderr_handle
+    let stdout_lines = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+    let stderr_lines = stderr_handle
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
 
@@ -370,12 +608,8 @@ pub(crate) fn run_scrcpy_worker(cfg: ScrcpyLaunchConfig) -> Result<(), String> {
     if let Some(status) = exit_status
         && !status.success()
     {
-        let detail = stderr_text.trim();
-        let err = if detail.is_empty() {
-            format!("exit code {status}")
-        } else {
-            detail.lines().last().unwrap_or(detail).to_string()
-        };
+        let fallback_status = format!("exit code {status}");
+        let err = summarize_scrcpy_lines(&stdout_lines, &stderr_lines, &fallback_status);
         return Err(tr_args!("err_adbtools_scrcpy_launch_failed", error = err));
     }
     Ok(())
@@ -388,6 +622,7 @@ fn run_adb_cli(
 ) -> Result<String, String> {
     let bin = adb_bin.ok_or_else(|| tr("err_adbtools_adb_cli_missing"))?;
     let mut cmd = hidden_command(bin);
+    configure_adb_env(&mut cmd, Some(bin));
     if let Some(s) = serial.filter(|s| !s.is_empty()) {
         cmd.arg("-s").arg(s);
     }
@@ -679,5 +914,67 @@ mod tests {
             Some(("scrcpy-linux-x86_64-", ".tar.gz"))
         );
         assert!(scrcpy_asset_pattern_for_target("linux", "aarch64").is_none());
+    }
+
+    #[test]
+    fn merge_env_paths_prepends_and_deduplicates() {
+        let prepend = [
+            PathBuf::from("/custom/adb"),
+            PathBuf::from("/opt/homebrew/bin"),
+        ];
+        let base = std::env::join_paths(["/opt/homebrew/bin", "/usr/bin"]).unwrap();
+        let joined = merge_env_paths(&prepend, Some(base.as_os_str())).unwrap();
+        let parsed: Vec<PathBuf> = std::env::split_paths(&joined).collect();
+        assert_eq!(
+            parsed,
+            vec![
+                PathBuf::from("/custom/adb"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_adb_devices_and_select_serial() {
+        let out = concat!(
+            "List of devices attached\n",
+            "* daemon not running\n",
+            "HA12345\tdevice\n",
+            "SER2\tunauthorized\n",
+        );
+        let entries = parse_adb_devices_output(out);
+        assert_eq!(
+            entries,
+            vec![
+                ("HA12345".to_string(), "device".to_string()),
+                ("SER2".to_string(), "unauthorized".to_string()),
+            ]
+        );
+        assert_eq!(
+            select_adb_device_serial(&entries, Some("HA12345")),
+            AdbDeviceProbe::Ready("HA12345".to_string())
+        );
+        assert_eq!(
+            select_adb_device_serial(&entries, Some("SER2")),
+            AdbDeviceProbe::Ready("HA12345".to_string())
+        );
+        assert_eq!(
+            select_adb_device_serial(&[("SER2".to_string(), "unauthorized".to_string())], None),
+            AdbDeviceProbe::Unauthorized("SER2".to_string())
+        );
+    }
+
+    #[test]
+    fn summarize_scrcpy_lines_surfaces_specific_root_cause() {
+        let stderr = vec![
+            "INFO: scrcpy 5.0.1".to_string(),
+            "ERROR: Device is unauthorized".to_string(),
+            "ERROR: Server connection failed".to_string(),
+        ];
+        assert_eq!(
+            summarize_scrcpy_lines(&[], &stderr, "exit 1"),
+            "ERROR: Device is unauthorized"
+        );
     }
 }
