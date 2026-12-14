@@ -99,13 +99,20 @@ pub(crate) fn normalize_scrcpy_candidate(path: &Path) -> Option<PathBuf> {
 
 fn bundled_scrcpy_candidates(exe_dir: &Path) -> Vec<PathBuf> {
     let name = exe_name("scrcpy");
-    let mut candidates = vec![exe_dir.join("scrcpy").join(&name)];
+    let beside_exe = exe_dir.join("scrcpy").join(&name);
     #[cfg(target_os = "macos")]
-    if let Some(contents_dir) = exe_dir.parent() {
-        let macos_dir = contents_dir.join("Resources").join("scrcpy");
-        candidates.push(macos_dir.join(&name));
+    {
+        let mut candidates = vec![beside_exe];
+        if let Some(contents_dir) = exe_dir.parent() {
+            let macos_dir = contents_dir.join("Resources").join("scrcpy");
+            candidates.push(macos_dir.join(&name));
+        }
+        candidates
     }
-    candidates
+    #[cfg(not(target_os = "macos"))]
+    {
+        vec![beside_exe]
+    }
 }
 
 /// Find the custom `scrcpy` binary bundled alongside LTBox, if present.
