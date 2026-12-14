@@ -17,6 +17,7 @@
   "adbtools_scrcpy_status_running": "Активен",
   "adbtools_scrcpy_stop": "Остановить scrcpy",
   "adbtools_scrcpy_title": "Зеркало экрана (scrcpy)",
+  "adbtools_scrcpy_wifi": "Wi-Fi",
   "adbtools_slot_current": "Текущий: {slot}",
   "adbtools_slot_desc": "Переключите активный слот A/B через EDL без перепрошивки (работает при заблокированном загрузчике).",
   "adbtools_slot_reboot_after": "Перезагрузить в систему после переключения",

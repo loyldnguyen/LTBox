@@ -255,6 +255,7 @@ scrcpy_otg(struct scrcpy_options *options) {
         .fullscreen = false,
         .start_fps_counter = false,
         .toolbar = false,
+        .live_recorder = NULL,
     };
 
     ok = sc_screen_init(&s->screen, &params);

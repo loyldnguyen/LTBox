@@ -154,6 +154,7 @@ pub(super) fn defers_message(app: &App, message: &Message) -> bool {
                 )
                 | Message::AdbTools(
                     AdbToolsMsg::StartScrcpy
+                        | AdbToolsMsg::StartScrcpyWifi
                         | AdbToolsMsg::SwitchSlot(_)
                         | AdbToolsMsg::SwitchSlotWithLoader(..)
                 )

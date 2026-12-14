@@ -9,33 +9,53 @@
 
 #include "controller.h"
 #include "file_pusher.h"
+#include "util/tick.h"
 
 #define SC_TOOLBAR_BOTTOM_HEIGHT 48
 #define SC_TOOLBAR_SIDE_WIDTH 52
-#define SC_TOOLBAR_BUTTON_COUNT 8
+#define SC_TOOLBAR_BUTTON_COUNT 17
+
+struct sc_keymap;
+struct sc_live_recorder;
 
 struct sc_toolbar {
     SDL_Window *window;
     struct sc_controller *controller;
     struct sc_file_pusher *fp;
+    struct sc_live_recorder *live_recorder;
+    struct sc_keymap *keymap;
+
     bool enabled;
     bool camera;
+    bool collapsed;
+    bool display_power_off;
+    bool always_on_top;
+
+    bool screenshot_requested;
+    bool relayout_requested;
 
     SDL_FRect bottom_rect;
     SDL_FRect left_rect;
     SDL_FRect right_rect;
     SDL_FRect btn_rects[SC_TOOLBAR_BUTTON_COUNT];
+    float left_divider_y;
+    float right_divider_y;
     float scale;
 
     int hovered_idx;
     int pressed_idx;
     bool key_down_sent;
+
+    char toast_text[96];
+    sc_tick toast_until;
 };
 
 void
 sc_toolbar_init(struct sc_toolbar *tb, SDL_Window *window,
                 struct sc_controller *controller, struct sc_file_pusher *fp,
-                bool enabled, bool camera);
+                struct sc_live_recorder *live_recorder,
+                struct sc_keymap *keymap, bool enabled, bool camera,
+                bool initial_always_on_top);
 
 uint16_t
 sc_toolbar_get_bottom_pixel_height(const struct sc_toolbar *tb);
@@ -45,6 +65,12 @@ sc_toolbar_get_side_pixel_width(const struct sc_toolbar *tb);
 
 void
 sc_toolbar_layout(struct sc_toolbar *tb, uint16_t win_w, uint16_t win_h);
+
+void
+sc_toolbar_show_toast(struct sc_toolbar *tb, const char *text);
+
+bool
+sc_toolbar_take_relayout(struct sc_toolbar *tb);
 
 void
 sc_toolbar_render(const struct sc_toolbar *tb, SDL_Renderer *renderer);

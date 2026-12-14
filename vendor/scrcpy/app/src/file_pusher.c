@@ -7,6 +7,7 @@
 #include "adb/adb.h"
 #include "control_msg.h"
 #include "controller.h"
+#include "events.h"
 #include "util/log.h"
 
 #define DEFAULT_PUSH_TARGET "/sdcard/Download/"
@@ -132,6 +133,17 @@ request_scan_file(struct sc_file_pusher *fp) {
     return true;
 }
 
+static void
+push_toast(const char *msg) {
+    char *copy = strdup(msg);
+    if (!copy) {
+        return;
+    }
+    if (!sc_push_event_with_data(SC_EVENT_TOOLBAR_TOAST, copy)) {
+        free(copy);
+    }
+}
+
 static int
 run_file_pusher(void *data) {
     struct sc_file_pusher *fp = data;
@@ -160,20 +172,26 @@ run_file_pusher(void *data) {
 
         if (req.action == SC_FILE_PUSHER_ACTION_INSTALL_APK) {
             LOGI("Installing %s...", req.file);
+            push_toast("Installing APK...");
             bool ok = sc_adb_install(intr, serial, req.file, 0);
             if (ok) {
                 LOGI("%s successfully installed", req.file);
+                push_toast("APK installed!");
             } else {
                 LOGE("Failed to install %s", req.file);
+                push_toast("APK install failed");
             }
         } else {
             LOGI("Pushing %s...", req.file);
+            push_toast("Sending file...");
             bool ok = sc_adb_push(intr, serial, req.file, push_target, 0);
             if (ok) {
                 LOGI("%s successfully pushed to %s", req.file, push_target);
                 request_scan_file(fp); // any error already logged
+                push_toast("Sent to Download!");
             } else {
                 LOGE("Failed to push %s to %s", req.file, push_target);
+                push_toast("Send file failed");
             }
         }
 

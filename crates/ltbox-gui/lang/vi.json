@@ -17,6 +17,7 @@
   "adbtools_scrcpy_status_running": "Đang chiếu",
   "adbtools_scrcpy_stop": "Tắt scrcpy",
   "adbtools_scrcpy_title": "Chiếu màn hình (scrcpy)",
+  "adbtools_scrcpy_wifi": "Qua Wi-Fi",
   "adbtools_slot_current": "Hiện tại: {slot}",
   "adbtools_slot_desc": "Chuyển slot A/B bằng EDL tích hợp mà không cần flash lại ROM (hỗ trợ cả máy khóa bootloader).",
   "adbtools_slot_reboot_after": "Tự khởi động lại vào hệ thống sau khi đổi slot",

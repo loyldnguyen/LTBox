@@ -143,13 +143,23 @@ impl App {
         .spacing(12)
         .align_y(iced::Alignment::Center);
 
-        let launch_btn = if self.adb_tools.scrcpy_running {
+        let controls: Element<'_, Message> = if self.adb_tools.scrcpy_running {
             m3_filled_button(self.t("adbtools_scrcpy_stop").to_string())
                 .on_press(Message::AdbTools(AdbToolsMsg::StopScrcpy))
+                .into()
         } else {
             let can_start = adb_ready && !busy && scrcpy_path.is_some();
-            m3_filled_button(self.t("adbtools_scrcpy_start").to_string())
-                .on_press_maybe(can_start.then_some(Message::AdbTools(AdbToolsMsg::StartScrcpy)))
+            row![
+                m3_filled_button(self.t("adbtools_scrcpy_start").to_string()).on_press_maybe(
+                    can_start.then_some(Message::AdbTools(AdbToolsMsg::StartScrcpy)),
+                ),
+                m3_outlined_button(self.t("adbtools_scrcpy_wifi").to_string()).on_press_maybe(
+                    can_start.then_some(Message::AdbTools(AdbToolsMsg::StartScrcpyWifi)),
+                ),
+            ]
+            .spacing(10)
+            .align_y(iced::Alignment::Center)
+            .into()
         };
 
         let body = column![
@@ -157,7 +167,7 @@ impl App {
                 .size(theme::text_size::BODY_SMALL)
                 .style(muted_style)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
-            launch_btn,
+            controls,
         ]
         .spacing(12.0)
         .width(Length::Fill);

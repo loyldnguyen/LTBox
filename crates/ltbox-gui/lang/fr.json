@@ -17,6 +17,7 @@
   "adbtools_scrcpy_status_running": "Actif",
   "adbtools_scrcpy_stop": "Arrêter scrcpy",
   "adbtools_scrcpy_title": "Miroir d’écran (scrcpy)",
+  "adbtools_scrcpy_wifi": "Wi-Fi",
   "adbtools_slot_current": "Actuel : {slot}",
   "adbtools_slot_desc": "Basculez le slot A/B actif via EDL sans reflasher (fonctionne même bootloader verrouillé).",
   "adbtools_slot_reboot_after": "Redémarrer le système après le changement de slot",

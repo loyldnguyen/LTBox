@@ -16,6 +16,7 @@
 #include "file_pusher.h"
 #include "hwdec.h"
 #include "keyboard_sdk.h"
+#include "live_recorder.h"
 #include "mouse_sdk.h"
 #include "recorder.h"
 #include "screen.h"
@@ -55,6 +56,7 @@ struct scrcpy {
     struct sc_decoder audio_decoder;
     struct sc_hwdec hwdec;
     struct sc_recorder recorder;
+    struct sc_live_recorder live_recorder;
     struct sc_video_regulator video_regulator;
 #ifdef HAVE_V4L2
     struct sc_v4l2_sink v4l2_sink;
@@ -358,6 +360,7 @@ scrcpy(struct scrcpy_options *options) {
     bool file_pusher_initialized = false;
     bool recorder_initialized = false;
     bool recorder_started = false;
+    bool live_recorder_initialized = false;
 #ifdef HAVE_V4L2
     bool v4l2_sink_initialized = false;
     bool v4l2_regulator_initialized = false;
@@ -623,6 +626,15 @@ scrcpy(struct scrcpy_options *options) {
         }
     }
 
+    struct sc_live_recorder *live_recorder = NULL;
+    if (!options->record_filename && options->video && options->window
+            && options->video_playback) {
+        if (sc_live_recorder_init(&s->live_recorder)) {
+            live_recorder_initialized = true;
+            live_recorder = &s->live_recorder;
+        }
+    }
+
     struct sc_controller *controller = NULL;
     struct sc_key_processor *kp = NULL;
     struct sc_mouse_processor *mp = NULL;
@@ -824,6 +836,7 @@ aoa_complete:
             .fullscreen = options->fullscreen,
             .start_fps_counter = options->start_fps_counter,
             .toolbar = options->toolbar && options->video_playback,
+            .live_recorder = live_recorder,
         };
 
         if (!sc_screen_init(&s->screen, &screen_params)) {
@@ -858,6 +871,13 @@ aoa_complete:
         sc_packet_source_add_sink(&s->video_demuxer.packet_source,
                                   &s->video_decoder.packet_sink);
 
+        if (live_recorder_initialized
+                && s->video_demuxer.packet_source.sink_count
+                       < SC_PACKET_SOURCE_MAX_SINKS) {
+            sc_packet_source_add_sink(&s->video_demuxer.packet_source,
+                                      &s->live_recorder.video_packet_sink);
+        }
+
         if (!sc_decoder_start(&s->video_decoder)) {
             goto end;
         }
@@ -873,6 +893,13 @@ aoa_complete:
 
         sc_packet_source_add_sink(&s->audio_demuxer.packet_source,
                                   &s->audio_decoder.packet_sink);
+
+        if (live_recorder_initialized && options->audio
+                && s->audio_demuxer.packet_source.sink_count
+                       < SC_PACKET_SOURCE_MAX_SINKS) {
+            sc_packet_source_add_sink(&s->audio_demuxer.packet_source,
+                                      &s->live_recorder.audio_packet_sink);
+        }
 
         if (!sc_decoder_start(&s->audio_decoder)) {
             goto end;
@@ -1181,6 +1208,9 @@ end:
     }
     if (recorder_initialized) {
         sc_recorder_destroy(&s->recorder);
+    }
+    if (live_recorder_initialized) {
+        sc_live_recorder_destroy(&s->live_recorder);
     }
 
     if (server_started) {

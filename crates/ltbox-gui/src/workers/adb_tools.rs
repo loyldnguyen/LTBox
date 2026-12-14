@@ -15,6 +15,7 @@ pub(crate) struct ScrcpyLaunchConfig {
     pub(crate) scrcpy_bin: PathBuf,
     pub(crate) adb_bin: Option<PathBuf>,
     pub(crate) serial: Option<String>,
+    pub(crate) tcpip: bool,
     pub(crate) child_slot: Arc<Mutex<Option<Child>>>,
     pub(crate) stop_requested: Arc<AtomicBool>,
 }
@@ -396,6 +397,9 @@ pub(crate) fn run_scrcpy_worker(cfg: ScrcpyLaunchConfig) -> Result<(), String> {
     }
     cmd.arg("--window-title").arg("LTBox - scrcpy");
     cmd.arg("--stay-awake");
+    if cfg.tcpip {
+        cmd.arg("--tcpip");
+    }
     if let Some(serial) = resolved_serial.as_deref().filter(|s| !s.is_empty()) {
         cmd.arg("-s").arg(serial);
     } else {

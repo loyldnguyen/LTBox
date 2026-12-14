@@ -1,12 +1,14 @@
 #include "screen.h"
 
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 #include <SDL3/SDL.h>
 
 #include "events.h"
 #include "icon.h"
 #include "options.h"
+#include "screenshot.h"
 #include "util/log.h"
 #include "util/sdl.h"
 
@@ -397,6 +399,20 @@ sc_screen_render(struct sc_screen *screen, bool update_content_rect) {
     }
 
 end:
+    if (screen->toolbar.screenshot_requested) {
+        screen->toolbar.screenshot_requested = false;
+        char shot_name[96];
+        if (sc_screenshot_capture(renderer, &screen->rect,
+                                  shot_name, sizeof(shot_name))) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "Saved %.60s", shot_name);
+            sc_toolbar_show_toast(&screen->toolbar, msg);
+        } else {
+            sc_toolbar_show_toast(&screen->toolbar, "Screenshot failed");
+        }
+    }
+    float density = sc_sdl_get_window_pixel_density(screen->window);
+    sc_keymap_render(&screen->keymap, renderer, &screen->rect, density);
     sc_toolbar_render(&screen->toolbar, renderer);
     sc_sdl_render_present(renderer);
 }
@@ -788,8 +804,10 @@ sc_screen_init(struct sc_screen *screen,
     // Initialize even if not used for simplicity
     sc_mouse_capture_init(&screen->mc, screen->window, params->shortcut_mods);
 
+    sc_keymap_init(&screen->keymap, screen, params->controller, params->camera);
     sc_toolbar_init(&screen->toolbar, screen->window, params->controller,
-                    params->fp, params->toolbar, params->camera);
+                    params->fp, params->live_recorder, &screen->keymap,
+                    params->toolbar, params->camera, params->always_on_top);
 
 #ifdef CONTINUOUS_RESIZING_WORKAROUND
     if (screen->video) {
@@ -920,6 +938,7 @@ sc_screen_destroy(struct sc_screen *screen) {
 #ifndef NDEBUG
     assert(!screen->open);
 #endif
+    sc_keymap_release_all(&screen->keymap);
 #ifdef CONTINUOUS_RESIZING_WORKAROUND
     if (screen->video) {
         SDL_RemoveEventWatch(event_watcher, screen);
@@ -966,6 +985,9 @@ sc_screen_destroy(struct sc_screen *screen) {
         free(event.user.data1);
     }
     while (sc_dequeue_event(SC_EVENT_TOOLBAR_FILE_PICKED, &event)) {
+        free(event.user.data1);
+    }
+    while (sc_dequeue_event(SC_EVENT_TOOLBAR_TOAST, &event)) {
         free(event.user.data1);
     }
 }
@@ -1372,7 +1394,19 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
         case SC_EVENT_TOOLBAR_FILE_PICKED:
             sc_toolbar_handle_picked_file(&screen->toolbar, event);
             return true;
+        case SC_EVENT_TOOLBAR_TOAST: {
+            char *toast = event->user.data1;
+            if (toast) {
+                sc_toolbar_show_toast(&screen->toolbar, toast);
+                free(toast);
+                if (screen->window_shown) {
+                    sc_screen_render(screen, false);
+                }
+            }
+            return true;
+        }
         case SC_EVENT_DEVICE_DISCONNECTED:
+            sc_keymap_release_all(&screen->keymap);
             assert(!screen->disconnected);
             screen->disconnected = true;
             if (!screen->window_shown) {
@@ -1399,14 +1433,39 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             return true;
     }
 
+    if (screen->keymap.aim_locked) {
+        bool keymap_redraw = false;
+        bool keymap_consumed =
+            sc_keymap_handle_event(&screen->keymap, event, &keymap_redraw);
+        if (keymap_redraw && screen->window_shown) {
+            sc_screen_render(screen, false);
+        }
+        if (keymap_consumed) {
+            return true;
+        }
+    }
+
     bool toolbar_redraw = false;
     bool toolbar_consumed =
         sc_toolbar_handle_event(&screen->toolbar, event, &toolbar_redraw);
-    if (toolbar_redraw && screen->window_shown) {
-        sc_screen_render(screen, false);
+    bool toolbar_relayout = sc_toolbar_take_relayout(&screen->toolbar);
+    if ((toolbar_relayout || toolbar_redraw) && screen->window_shown) {
+        sc_screen_render(screen, toolbar_relayout);
     }
     if (toolbar_consumed) {
         return true;
+    }
+
+    if (!screen->keymap.aim_locked) {
+        bool keymap_redraw = false;
+        bool keymap_consumed =
+            sc_keymap_handle_event(&screen->keymap, event, &keymap_redraw);
+        if (keymap_redraw && screen->window_shown) {
+            sc_screen_render(screen, false);
+        }
+        if (keymap_consumed) {
+            return true;
+        }
     }
 
     if (sc_screen_is_relative_mode(screen)

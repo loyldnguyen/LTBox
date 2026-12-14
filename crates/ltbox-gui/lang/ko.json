@@ -17,6 +17,7 @@
   "adbtools_scrcpy_status_running": "실행 중",
   "adbtools_scrcpy_stop": "scrcpy 중지",
   "adbtools_scrcpy_title": "화면 공유 (scrcpy)",
+  "adbtools_scrcpy_wifi": "Wi-Fi",
   "adbtools_slot_current": "현재: {slot}",
   "adbtools_slot_desc": "펌웨어 재설치 없이 EDL로 활성 A/B 슬롯을 변경합니다 (부트로더 잠금 상태에서도 작동).",
   "adbtools_slot_reboot_after": "슬롯 전환 후 시스템으로 재부팅",

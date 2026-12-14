@@ -522,6 +522,7 @@ pub(crate) enum RebootMsg {
 #[derive(Debug, Clone)]
 pub(crate) enum AdbToolsMsg {
     StartScrcpy,
+    StartScrcpyWifi,
     StopScrcpy,
     ScrcpyExited(Result<(), String>),
     ToggleRebootAfterSwitch(bool),

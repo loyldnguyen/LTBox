@@ -19,39 +19,8 @@ impl App {
 
     pub(crate) fn update_adb_tools(&mut self, msg: AdbToolsMsg) -> Task<Message> {
         match msg {
-            AdbToolsMsg::StartScrcpy => {
-                if self.operation.is_running() || self.adb_tools.scrcpy_running {
-                    return Task::none();
-                }
-                if !matches!(self.device.connection, ConnectionStatus::Adb) {
-                    self.error_msg = Some(self.t("err_no_adb_device_replug").to_string());
-                    return Task::none();
-                }
-                let Some(scrcpy_path) = resolve_scrcpy_binary() else {
-                    self.error_msg = Some(self.t("err_adbtools_scrcpy_not_found").to_string());
-                    return Task::none();
-                };
-                let adb_bin = resolve_adb_for_scrcpy(Some(&scrcpy_path));
-                let serial = self.active_adb_serial();
-                let cfg = ScrcpyLaunchConfig {
-                    scrcpy_bin: scrcpy_path,
-                    adb_bin,
-                    serial,
-                    child_slot: Arc::clone(&self.adb_tools.scrcpy_child),
-                    stop_requested: Arc::clone(&self.adb_tools.scrcpy_stop_requested),
-                };
-                self.adb_tools.scrcpy_running = true;
-                self.adb_tools.status_notice = None;
-                self.error_msg = None;
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || run_scrcpy_worker(cfg))
-                            .await
-                            .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
-                    },
-                    |r| Message::AdbTools(AdbToolsMsg::ScrcpyExited(r)),
-                )
-            }
+            AdbToolsMsg::StartScrcpy => self.start_scrcpy(false),
+            AdbToolsMsg::StartScrcpyWifi => self.start_scrcpy(true),
             AdbToolsMsg::StopScrcpy => {
                 self.adb_tools.stop_scrcpy_child();
                 Task::none()
@@ -129,6 +98,41 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    fn start_scrcpy(&mut self, tcpip: bool) -> Task<Message> {
+        if self.operation.is_running() || self.adb_tools.scrcpy_running {
+            return Task::none();
+        }
+        if !matches!(self.device.connection, ConnectionStatus::Adb) {
+            self.error_msg = Some(self.t("err_no_adb_device_replug").to_string());
+            return Task::none();
+        }
+        let Some(scrcpy_path) = resolve_scrcpy_binary() else {
+            self.error_msg = Some(self.t("err_adbtools_scrcpy_not_found").to_string());
+            return Task::none();
+        };
+        let adb_bin = resolve_adb_for_scrcpy(Some(&scrcpy_path));
+        let serial = self.active_adb_serial();
+        let cfg = ScrcpyLaunchConfig {
+            scrcpy_bin: scrcpy_path,
+            adb_bin,
+            serial,
+            tcpip,
+            child_slot: Arc::clone(&self.adb_tools.scrcpy_child),
+            stop_requested: Arc::clone(&self.adb_tools.scrcpy_stop_requested),
+        };
+        self.adb_tools.scrcpy_running = true;
+        self.adb_tools.status_notice = None;
+        self.error_msg = None;
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || run_scrcpy_worker(cfg))
+                    .await
+                    .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
+            },
+            |r| Message::AdbTools(AdbToolsMsg::ScrcpyExited(r)),
+        )
     }
 
     fn start_edl_slot_switch(
