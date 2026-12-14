@@ -399,6 +399,11 @@ pub(crate) fn run_scrcpy_worker(cfg: ScrcpyLaunchConfig) -> Result<(), String> {
     cmd.arg("--stay-awake");
     if cfg.tcpip {
         cmd.arg("--tcpip");
+        cmd.arg("--video-bit-rate=12M");
+        cmd.arg("--max-fps=60");
+    } else {
+        cmd.arg("--video-bit-rate=20M");
+        cmd.arg("--max-fps=120");
     }
     if let Some(serial) = resolved_serial.as_deref().filter(|s| !s.is_empty()) {
         cmd.arg("-s").arg(serial);

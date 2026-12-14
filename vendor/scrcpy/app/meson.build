@@ -24,7 +24,6 @@ src = [
     'src/icon.c',
     'src/input_manager.c',
     'src/keyboard_sdk.c',
-    'src/keymap.c',
     'src/live_recorder.c',
     'src/mouse_capture.c',
     'src/mouse_sdk.c',

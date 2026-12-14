@@ -16,7 +16,6 @@
 #include "fps_counter.h"
 #include "frame_buffer.h"
 #include "input_manager.h"
-#include "keymap.h"
 #include "mouse_capture.h"
 #include "options.h"
 #include "texture.h"
@@ -111,7 +110,6 @@ struct sc_screen {
     bool is_icon_active;
 
     struct sc_toolbar toolbar;
-    struct sc_keymap keymap;
 
     // Track resize requests caused by frame-size changes
     struct sc_resize_tracker {

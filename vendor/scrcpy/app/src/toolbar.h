@@ -13,9 +13,8 @@
 
 #define SC_TOOLBAR_BOTTOM_HEIGHT 48
 #define SC_TOOLBAR_SIDE_WIDTH 52
-#define SC_TOOLBAR_BUTTON_COUNT 17
+#define SC_TOOLBAR_BUTTON_COUNT 13
 
-struct sc_keymap;
 struct sc_live_recorder;
 
 struct sc_toolbar {
@@ -23,16 +22,13 @@ struct sc_toolbar {
     struct sc_controller *controller;
     struct sc_file_pusher *fp;
     struct sc_live_recorder *live_recorder;
-    struct sc_keymap *keymap;
 
     bool enabled;
     bool camera;
-    bool collapsed;
     bool display_power_off;
     bool always_on_top;
 
     bool screenshot_requested;
-    bool relayout_requested;
 
     SDL_FRect bottom_rect;
     SDL_FRect left_rect;
@@ -48,14 +44,30 @@ struct sc_toolbar {
 
     char toast_text[96];
     sc_tick toast_until;
+
+    SDL_Texture *tex_bottom;
+    SDL_Texture *tex_left;
+    SDL_Texture *tex_right;
+    int tex_bottom_w;
+    int tex_bottom_h;
+    int tex_left_w;
+    int tex_left_h;
+    int tex_right_w;
+    int tex_right_h;
+    bool dirty;
+    bool last_recording;
+    uint32_t last_rec_sec;
+    bool last_toast_active;
 };
 
 void
 sc_toolbar_init(struct sc_toolbar *tb, SDL_Window *window,
                 struct sc_controller *controller, struct sc_file_pusher *fp,
-                struct sc_live_recorder *live_recorder,
-                struct sc_keymap *keymap, bool enabled, bool camera,
-                bool initial_always_on_top);
+                struct sc_live_recorder *live_recorder, bool enabled,
+                bool camera, bool initial_always_on_top);
+
+void
+sc_toolbar_destroy(struct sc_toolbar *tb);
 
 uint16_t
 sc_toolbar_get_bottom_pixel_height(const struct sc_toolbar *tb);
@@ -69,11 +81,8 @@ sc_toolbar_layout(struct sc_toolbar *tb, uint16_t win_w, uint16_t win_h);
 void
 sc_toolbar_show_toast(struct sc_toolbar *tb, const char *text);
 
-bool
-sc_toolbar_take_relayout(struct sc_toolbar *tb);
-
 void
-sc_toolbar_render(const struct sc_toolbar *tb, SDL_Renderer *renderer);
+sc_toolbar_render(struct sc_toolbar *tb, SDL_Renderer *renderer);
 
 bool
 sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event,

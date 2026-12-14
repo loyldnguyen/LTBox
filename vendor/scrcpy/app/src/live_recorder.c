@@ -14,21 +14,6 @@
 #define DOWNCAST_AUDIO(SINK) \
     container_of(SINK, struct sc_live_recorder, audio_packet_sink)
 
-static void
-clear_gop_buffers(struct sc_live_recorder *lr) {
-    for (size_t i = 0; i < lr->gop_video_count; ++i) {
-        av_packet_free(&lr->gop_video[i]);
-    }
-    lr->gop_video_count = 0;
-
-    for (size_t i = 0; i < lr->gop_audio_count; ++i) {
-        av_packet_free(&lr->gop_audio[i]);
-    }
-    lr->gop_audio_count = 0;
-    lr->gop_complete = false;
-    lr->gop_start_pts = AV_NOPTS_VALUE;
-}
-
 static bool
 file_exists(const char *path) {
     struct stat st;
@@ -124,32 +109,16 @@ video_sink_push(struct sc_packet_sink *sink, const AVPacket *packet) {
         return SC_SINK_OK;
     }
 
-    if (packet->flags & AV_PKT_FLAG_KEY) {
-        clear_gop_buffers(lr);
-        lr->gop_complete = true;
-        lr->gop_start_pts = packet->pts;
+    if (!lr->active) {
+        sc_mutex_unlock(&lr->mutex);
+        return SC_SINK_OK;
     }
 
-    if (lr->gop_complete) {
-        if (lr->gop_video_count < SC_LIVE_REC_MAX_GOP) {
-            AVPacket *clone = av_packet_clone(packet);
-            if (clone) {
-                lr->gop_video[lr->gop_video_count++] = clone;
-            }
-        } else {
-            clear_gop_buffers(lr);
-        }
+    if (lr->awaiting_keyframe && (packet->flags & AV_PKT_FLAG_KEY)) {
+        lr->awaiting_keyframe = false;
     }
-
-    if (lr->active) {
-        if (lr->awaiting_keyframe) {
-            if (packet->flags & AV_PKT_FLAG_KEY) {
-                lr->awaiting_keyframe = false;
-            }
-        }
-        if (!lr->awaiting_keyframe) {
-            lr->rec.video_packet_sink.ops->push(&lr->rec.video_packet_sink, packet);
-        }
+    if (!lr->awaiting_keyframe) {
+        lr->rec.video_packet_sink.ops->push(&lr->rec.video_packet_sink, packet);
     }
 
     sc_mutex_unlock(&lr->mutex);
@@ -205,15 +174,6 @@ audio_sink_push(struct sc_packet_sink *sink, const AVPacket *packet) {
         return SC_SINK_OK;
     }
 
-    if (lr->gop_complete && lr->gop_start_pts != AV_NOPTS_VALUE
-            && packet->pts >= lr->gop_start_pts
-            && lr->gop_audio_count < SC_LIVE_REC_MAX_GOP) {
-        AVPacket *clone = av_packet_clone(packet);
-        if (clone) {
-            lr->gop_audio[lr->gop_audio_count++] = clone;
-        }
-    }
-
     if (lr->active && lr->rec_has_audio && !lr->awaiting_keyframe) {
         lr->rec.audio_packet_sink.ops->push(&lr->rec.audio_packet_sink, packet);
     }
@@ -233,7 +193,6 @@ audio_sink_disable(struct sc_packet_sink *sink) {
 bool
 sc_live_recorder_init(struct sc_live_recorder *lr) {
     memset(lr, 0, sizeof(*lr));
-    lr->gop_start_pts = AV_NOPTS_VALUE;
 
     if (!sc_mutex_init(&lr->mutex)) {
         return false;
@@ -330,21 +289,7 @@ sc_live_recorder_start(struct sc_live_recorder *lr,
         }
     }
 
-    if (lr->gop_complete && lr->gop_video_count > 0) {
-        lr->awaiting_keyframe = false;
-        for (size_t i = 0; i < lr->gop_video_count; ++i) {
-            lr->rec.video_packet_sink.ops->push(&lr->rec.video_packet_sink,
-                                                lr->gop_video[i]);
-        }
-        if (has_audio) {
-            for (size_t i = 0; i < lr->gop_audio_count; ++i) {
-                lr->rec.audio_packet_sink.ops->push(&lr->rec.audio_packet_sink,
-                                                    lr->gop_audio[i]);
-            }
-        }
-    } else {
-        lr->awaiting_keyframe = true;
-    }
+    lr->awaiting_keyframe = true;
 
     lr->active = true;
     lr->rec_initialized = true;
@@ -427,7 +372,6 @@ sc_live_recorder_destroy(struct sc_live_recorder *lr) {
     sc_live_recorder_stop(lr, NULL, 0);
 
     sc_mutex_lock(&lr->mutex);
-    clear_gop_buffers(lr);
     av_packet_free(&lr->video_config_pkt);
     av_packet_free(&lr->audio_config_pkt);
     avcodec_parameters_free(&lr->video_params);

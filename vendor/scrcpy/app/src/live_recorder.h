@@ -14,8 +14,6 @@
 #include "util/thread.h"
 #include "util/tick.h"
 
-#define SC_LIVE_REC_MAX_GOP 256
-
 struct sc_live_recorder {
     struct sc_packet_sink video_packet_sink;
     struct sc_packet_sink audio_packet_sink;
@@ -32,14 +30,6 @@ struct sc_live_recorder {
     AVCodecParameters *audio_params;
     struct sc_stream_session audio_session;
     AVPacket *audio_config_pkt;
-
-    // Buffered latest GOP so on-demand MP4 starts smoothly on a keyframe
-    AVPacket *gop_video[SC_LIVE_REC_MAX_GOP];
-    size_t gop_video_count;
-    AVPacket *gop_audio[SC_LIVE_REC_MAX_GOP];
-    size_t gop_audio_count;
-    bool gop_complete;
-    int64_t gop_start_pts;
 
     // Active MP4 recording state
     bool active;

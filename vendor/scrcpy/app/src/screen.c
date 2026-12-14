@@ -411,8 +411,6 @@ end:
             sc_toolbar_show_toast(&screen->toolbar, "Screenshot failed");
         }
     }
-    float density = sc_sdl_get_window_pixel_density(screen->window);
-    sc_keymap_render(&screen->keymap, renderer, &screen->rect, density);
     sc_toolbar_render(&screen->toolbar, renderer);
     sc_sdl_render_present(renderer);
 }
@@ -804,10 +802,9 @@ sc_screen_init(struct sc_screen *screen,
     // Initialize even if not used for simplicity
     sc_mouse_capture_init(&screen->mc, screen->window, params->shortcut_mods);
 
-    sc_keymap_init(&screen->keymap, screen, params->controller, params->camera);
     sc_toolbar_init(&screen->toolbar, screen->window, params->controller,
-                    params->fp, params->live_recorder, &screen->keymap,
-                    params->toolbar, params->camera, params->always_on_top);
+                    params->fp, params->live_recorder, params->toolbar,
+                    params->camera, params->always_on_top);
 
 #ifdef CONTINUOUS_RESIZING_WORKAROUND
     if (screen->video) {
@@ -848,6 +845,7 @@ sc_screen_init(struct sc_screen *screen,
     return true;
 
 error_destroy_texture:
+    sc_toolbar_destroy(&screen->toolbar);
     sc_texture_destroy(&screen->tex);
 error_destroy_renderer:
 #ifdef SC_DISPLAY_FORCE_OPENGL_CORE_PROFILE
@@ -938,7 +936,6 @@ sc_screen_destroy(struct sc_screen *screen) {
 #ifndef NDEBUG
     assert(!screen->open);
 #endif
-    sc_keymap_release_all(&screen->keymap);
 #ifdef CONTINUOUS_RESIZING_WORKAROUND
     if (screen->video) {
         SDL_RemoveEventWatch(event_watcher, screen);
@@ -947,6 +944,7 @@ sc_screen_destroy(struct sc_screen *screen) {
     if (screen->disconnect_started) {
         sc_disconnect_destroy(&screen->disconnect);
     }
+    sc_toolbar_destroy(&screen->toolbar);
     sc_texture_destroy(&screen->tex);
     av_frame_free(&screen->frame);
     if (screen->resume_frame) {
@@ -1406,7 +1404,6 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             return true;
         }
         case SC_EVENT_DEVICE_DISCONNECTED:
-            sc_keymap_release_all(&screen->keymap);
             assert(!screen->disconnected);
             screen->disconnected = true;
             if (!screen->window_shown) {
@@ -1433,39 +1430,14 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
             return true;
     }
 
-    if (screen->keymap.aim_locked) {
-        bool keymap_redraw = false;
-        bool keymap_consumed =
-            sc_keymap_handle_event(&screen->keymap, event, &keymap_redraw);
-        if (keymap_redraw && screen->window_shown) {
-            sc_screen_render(screen, false);
-        }
-        if (keymap_consumed) {
-            return true;
-        }
-    }
-
     bool toolbar_redraw = false;
     bool toolbar_consumed =
         sc_toolbar_handle_event(&screen->toolbar, event, &toolbar_redraw);
-    bool toolbar_relayout = sc_toolbar_take_relayout(&screen->toolbar);
-    if ((toolbar_relayout || toolbar_redraw) && screen->window_shown) {
-        sc_screen_render(screen, toolbar_relayout);
+    if (toolbar_redraw && screen->window_shown) {
+        sc_screen_render(screen, false);
     }
     if (toolbar_consumed) {
         return true;
-    }
-
-    if (!screen->keymap.aim_locked) {
-        bool keymap_redraw = false;
-        bool keymap_consumed =
-            sc_keymap_handle_event(&screen->keymap, event, &keymap_redraw);
-        if (keymap_redraw && screen->window_shown) {
-            sc_screen_render(screen, false);
-        }
-        if (keymap_consumed) {
-            return true;
-        }
     }
 
     if (sc_screen_is_relative_mode(screen)
