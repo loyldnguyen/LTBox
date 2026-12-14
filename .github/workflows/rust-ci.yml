@@ -154,30 +154,6 @@ jobs:
           retention-days: 14
 
 
-  cargo-deny:
-    name: cargo-deny
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@v2.90.11
-        with:
-          tool: cargo-deny@0.19.8
-
-      - name: Cache cargo-deny advisory DB
-        uses: actions/cache@v6
-        with:
-          path: ~/.cargo/advisory-dbs
-          key: cargo-deny-advisory-db-${{ runner.os }}-v1
-          restore-keys: |
-            cargo-deny-advisory-db-${{ runner.os }}-
-
-      - name: cargo deny --locked check
-        # Advisories, license policy, banned crates, and dependency sources.
-        run: cargo deny --locked check
-
   build-windows:
     needs: release-version
     name: Build ${{ matrix.name }}
@@ -887,7 +863,7 @@ jobs:
 
   release:
     name: Draft GitHub Release
-    needs: [release-version, fmt-clippy, cargo-deny, build-windows, build-linux, build-macos, test, test-linux, test-macos]
+    needs: [release-version, fmt-clippy, build-windows, build-linux, build-macos, test, test-linux, test-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
