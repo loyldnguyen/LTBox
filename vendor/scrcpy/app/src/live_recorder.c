@@ -88,7 +88,11 @@ video_sink_open(struct sc_packet_sink *sink, const AVCodecParameters *params,
         sc_mutex_unlock(&lr->mutex);
         return false;
     }
-    lr->video_session = *session;
+    if (session) {
+        lr->video_session = *session;
+    } else {
+        memset(&lr->video_session, 0, sizeof(lr->video_session));
+    }
     lr->video_open = true;
     sc_mutex_unlock(&lr->mutex);
     return true;
@@ -164,7 +168,11 @@ audio_sink_open(struct sc_packet_sink *sink, const AVCodecParameters *params,
         sc_mutex_unlock(&lr->mutex);
         return false;
     }
-    lr->audio_session = *session;
+    if (session) {
+        lr->audio_session = *session;
+    } else {
+        memset(&lr->audio_session, 0, sizeof(lr->audio_session));
+    }
     lr->audio_open = true;
     lr->audio_disabled = false;
     sc_mutex_unlock(&lr->mutex);
@@ -309,7 +317,7 @@ sc_live_recorder_start(struct sc_live_recorder *lr,
     if (has_audio) {
         if (!lr->rec.audio_packet_sink.ops->open(&lr->rec.audio_packet_sink,
                                                  lr->audio_params,
-                                                 &lr->audio_session)) {
+                                                 NULL)) {
             sc_mutex_unlock(&lr->mutex);
             sc_recorder_stop(&lr->rec);
             sc_recorder_join(&lr->rec);
