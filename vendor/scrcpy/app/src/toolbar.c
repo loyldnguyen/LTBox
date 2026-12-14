@@ -13,12 +13,15 @@
 #include "util/sdl.h"
 
 enum sc_toolbar_btn_id {
-    SC_TB_BTN_BACK = 0,
+    // Bottom navigation dock: Menu (3 bars) - Home - Back
+    SC_TB_BTN_RECENTS = 0,
     SC_TB_BTN_HOME,
-    SC_TB_BTN_RECENTS,
+    SC_TB_BTN_BACK,
+    // Left vertical dock: Power - Vol+ - Vol-
     SC_TB_BTN_POWER,
-    SC_TB_BTN_VOL_DOWN,
     SC_TB_BTN_VOL_UP,
+    SC_TB_BTN_VOL_DOWN,
+    // Right vertical dock: APK install - File transfer
     SC_TB_BTN_APK,
     SC_TB_BTN_FILE,
 };
@@ -30,12 +33,12 @@ struct sc_toolbar_btn_spec {
 };
 
 static const struct sc_toolbar_btn_spec sc_toolbar_specs[SC_TOOLBAR_BUTTON_COUNT] = {
-    [SC_TB_BTN_BACK]     = { AKEYCODE_BACK,        "BACK",        false },
-    [SC_TB_BTN_HOME]     = { AKEYCODE_HOME,        "HOME",        false },
     [SC_TB_BTN_RECENTS]  = { AKEYCODE_APP_SWITCH,  "APP_SWITCH",  false },
+    [SC_TB_BTN_HOME]     = { AKEYCODE_HOME,        "HOME",        false },
+    [SC_TB_BTN_BACK]     = { AKEYCODE_BACK,        "BACK",        false },
     [SC_TB_BTN_POWER]    = { AKEYCODE_POWER,       "POWER",       false },
-    [SC_TB_BTN_VOL_DOWN] = { AKEYCODE_VOLUME_DOWN, "VOLUME_DOWN", false },
     [SC_TB_BTN_VOL_UP]   = { AKEYCODE_VOLUME_UP,   "VOLUME_UP",   false },
+    [SC_TB_BTN_VOL_DOWN] = { AKEYCODE_VOLUME_DOWN, "VOLUME_DOWN", false },
     [SC_TB_BTN_APK]      = { AKEYCODE_UNKNOWN,     "APK",         true  },
     [SC_TB_BTN_FILE]     = { AKEYCODE_UNKNOWN,     "FILE",        true  },
 };
@@ -124,7 +127,9 @@ sc_toolbar_init(struct sc_toolbar *tb, SDL_Window *window,
     tb->fp = fp;
     tb->enabled = enabled;
     tb->camera = camera;
-    tb->bar_rect = (SDL_FRect) { 0, 0, 0, 0 };
+    tb->bottom_rect = (SDL_FRect) { 0, 0, 0, 0 };
+    tb->left_rect = (SDL_FRect) { 0, 0, 0, 0 };
+    tb->right_rect = (SDL_FRect) { 0, 0, 0, 0 };
     for (int i = 0; i < SC_TOOLBAR_BUTTON_COUNT; ++i) {
         tb->btn_rects[i] = (SDL_FRect) { 0, 0, 0, 0 };
     }
@@ -134,95 +139,167 @@ sc_toolbar_init(struct sc_toolbar *tb, SDL_Window *window,
     tb->key_down_sent = false;
 }
 
+static float
+get_density(const struct sc_toolbar *tb) {
+    float density = sc_sdl_get_window_pixel_density(tb->window);
+    return density < 1.0f ? 1.0f : density;
+}
+
 uint16_t
-sc_toolbar_get_pixel_height(const struct sc_toolbar *tb) {
+sc_toolbar_get_bottom_pixel_height(const struct sc_toolbar *tb) {
     if (!tb->enabled) {
         return 0;
     }
-    float density = sc_sdl_get_window_pixel_density(tb->window);
-    if (density < 1.0f) {
-        density = 1.0f;
+    return (uint16_t) (SC_TOOLBAR_BOTTOM_HEIGHT * get_density(tb) + 0.5f);
+}
+
+uint16_t
+sc_toolbar_get_side_pixel_width(const struct sc_toolbar *tb) {
+    if (!tb->enabled) {
+        return 0;
     }
-    return (uint16_t) (SC_TOOLBAR_LOGICAL_HEIGHT * density + 0.5f);
+    return (uint16_t) (SC_TOOLBAR_SIDE_WIDTH * get_density(tb) + 0.5f);
+}
+
+static SDL_FRect
+align_rect(float x, float y, float w, float h) {
+    return (SDL_FRect) {
+        .x = (float) (int32_t) (x + 0.5f),
+        .y = (float) (int32_t) (y + 0.5f),
+        .w = (float) (int32_t) (w + 0.5f),
+        .h = (float) (int32_t) (h + 0.5f),
+    };
+}
+
+static void
+layout_vertical_rail(SDL_FRect rail_rect, float density, int first_idx, int count,
+                     SDL_FRect *btn_rects) {
+    if (rail_rect.w <= 0.0f || rail_rect.h <= 0.0f || count <= 0) {
+        for (int i = 0; i < count; ++i) {
+            btn_rects[first_idx + i] = (SDL_FRect) { 0, 0, 0, 0 };
+        }
+        return;
+    }
+
+    float pad_x = 6.0f * density;
+    float btn_w = rail_rect.w - 2.0f * pad_x;
+    if (btn_w < 14.0f) {
+        btn_w = rail_rect.w * 0.8f;
+    }
+
+    float pad_y = 10.0f * density;
+    float gap_y = 10.0f * density;
+    float avail_h = rail_rect.h - 2.0f * pad_y - (float) (count - 1) * gap_y;
+    if (avail_h < (float) count * 16.0f) {
+        gap_y = 4.0f * density;
+        pad_y = 4.0f * density;
+        avail_h = rail_rect.h - 2.0f * pad_y - (float) (count - 1) * gap_y;
+    }
+
+    float max_h = 44.0f * density;
+    float btn_h = avail_h > 0.0f ? (avail_h / (float) count) : 20.0f;
+    if (btn_h > max_h) {
+        btn_h = max_h;
+    }
+
+    float total_h = (float) count * btn_h + (float) (count - 1) * gap_y;
+    float start_y = rail_rect.y + (rail_rect.h - total_h) * 0.5f;
+    if (start_y < rail_rect.y + 2.0f) {
+        start_y = rail_rect.y + 2.0f;
+    }
+    float btn_x = rail_rect.x + (rail_rect.w - btn_w) * 0.5f;
+
+    float y = start_y;
+    for (int i = 0; i < count; ++i) {
+        btn_rects[first_idx + i] = align_rect(btn_x, y, btn_w, btn_h);
+        y += btn_h + gap_y;
+    }
 }
 
 void
 sc_toolbar_layout(struct sc_toolbar *tb, uint16_t win_w, uint16_t win_h) {
     if (!tb->enabled || win_w == 0 || win_h == 0) {
-        tb->bar_rect = (SDL_FRect) { 0, 0, 0, 0 };
+        tb->bottom_rect = (SDL_FRect) { 0, 0, 0, 0 };
+        tb->left_rect = (SDL_FRect) { 0, 0, 0, 0 };
+        tb->right_rect = (SDL_FRect) { 0, 0, 0, 0 };
         for (int i = 0; i < SC_TOOLBAR_BUTTON_COUNT; ++i) {
             tb->btn_rects[i] = (SDL_FRect) { 0, 0, 0, 0 };
         }
         return;
     }
 
-    float density = sc_sdl_get_window_pixel_density(tb->window);
-    if (density < 1.0f) {
-        density = 1.0f;
-    }
+    float density = get_density(tb);
     tb->scale = density;
 
-    float bar_h = (float) sc_toolbar_get_pixel_height(tb);
-    if (bar_h > win_h) {
-        bar_h = (float) win_h;
+    float bottom_h = (float) sc_toolbar_get_bottom_pixel_height(tb);
+    if (bottom_h > (float) win_h) {
+        bottom_h = (float) win_h;
     }
-    tb->bar_rect = (SDL_FRect) {
+    float rail_h = (float) win_h - bottom_h;
+    if (rail_h < 0.0f) {
+        rail_h = 0.0f;
+    }
+
+    float side_w = (float) sc_toolbar_get_side_pixel_width(tb);
+    if (2.0f * side_w > (float) win_w) {
+        side_w = (float) win_w * 0.5f;
+    }
+
+    tb->bottom_rect = (SDL_FRect) {
         .x = 0.0f,
-        .y = (float) win_h - bar_h,
+        .y = rail_h,
         .w = (float) win_w,
-        .h = bar_h,
+        .h = bottom_h,
+    };
+    tb->left_rect = (SDL_FRect) {
+        .x = 0.0f,
+        .y = 0.0f,
+        .w = side_w,
+        .h = rail_h,
+    };
+    tb->right_rect = (SDL_FRect) {
+        .x = (float) win_w - side_w,
+        .y = 0.0f,
+        .w = side_w,
+        .h = rail_h,
     };
 
-    float pad_x = 8.0f * density;
-    float gap = 5.0f * density;
-    float div_extra = 6.0f * density;
-    float total_fixed = 2.0f * pad_x + (SC_TOOLBAR_BUTTON_COUNT - 1) * gap + div_extra;
-
-    float avail = (float) win_w - total_fixed;
-    if (avail < (float) SC_TOOLBAR_BUTTON_COUNT * 14.0f) {
-        gap = 2.0f * density;
-        pad_x = 3.0f * density;
-        div_extra = 3.0f * density;
-        avail = (float) win_w - (2.0f * pad_x + (SC_TOOLBAR_BUTTON_COUNT - 1) * gap + div_extra);
+    // Bottom horizontal dock: Menu (3 bars) - Home - Back centered horizontally
+    float gap_x = 12.0f * density;
+    float pad_x = 12.0f * density;
+    float avail_w = (float) win_w - 2.0f * pad_x - 2.0f * gap_x;
+    if (avail_w < 3.0f * 20.0f) {
+        gap_x = 4.0f * density;
+        pad_x = 4.0f * density;
+        avail_w = (float) win_w - 2.0f * pad_x - 2.0f * gap_x;
     }
-
-    // Standard key buttons take weight 1.0; APK/FILE badges take weight 1.25
-    float units = 6.0f + 2.5f;
-    float unit_w = avail > 0.0f ? (avail / units) : 12.0f;
-    float max_unit = 42.0f * density;
-    if (unit_w > max_unit) {
-        unit_w = max_unit;
+    float max_btn_w = 64.0f * density;
+    float btn_w = avail_w > 0.0f ? (avail_w / 3.0f) : 24.0f;
+    if (btn_w > max_btn_w) {
+        btn_w = max_btn_w;
     }
-
-    float key_w = unit_w;
-    float file_w = unit_w * 1.25f;
-    float total_w = 6.0f * key_w + 2.0f * file_w
-                  + (SC_TOOLBAR_BUTTON_COUNT - 1) * gap + div_extra;
-    float start_x = ((float) win_w - total_w) * 0.5f;
-    if (start_x < pad_x) {
-        start_x = pad_x;
-    }
-
-    float btn_h = bar_h - 12.0f * density;
+    float btn_h = bottom_h - 12.0f * density;
     if (btn_h < 18.0f) {
-        btn_h = bar_h * 0.75f;
+        btn_h = bottom_h * 0.75f;
     }
-    float btn_y = tb->bar_rect.y + (bar_h - btn_h) * 0.5f;
+    float total_w = 3.0f * btn_w + 2.0f * gap_x;
+    float bx = ((float) win_w - total_w) * 0.5f;
+    if (bx < pad_x) {
+        bx = pad_x;
+    }
+    float by = tb->bottom_rect.y + (bottom_h - btn_h) * 0.5f;
+    for (int i = 0; i < 3; ++i) {
+        tb->btn_rects[SC_TB_BTN_RECENTS + i] = align_rect(bx, by, btn_w, btn_h);
+        bx += btn_w + gap_x;
+    }
 
-    float x = start_x;
-    for (int i = 0; i < SC_TOOLBAR_BUTTON_COUNT; ++i) {
-        float w = sc_toolbar_specs[i].is_file_action ? file_w : key_w;
-        if (i == SC_TB_BTN_APK) {
-            x += div_extra;
-        }
-        tb->btn_rects[i] = (SDL_FRect) {
-            .x = (float) (int32_t) (x + 0.5f),
-            .y = (float) (int32_t) (btn_y + 0.5f),
-            .w = (float) (int32_t) (w + 0.5f),
-            .h = (float) (int32_t) (btn_h + 0.5f),
-        };
-        x += w + gap;
-    }
+    // Left vertical dock: Power - Vol+ - Vol-
+    layout_vertical_rail(tb->left_rect, density, SC_TB_BTN_POWER, 3,
+                         tb->btn_rects);
+
+    // Right vertical dock: APK - FILE
+    layout_vertical_rail(tb->right_rect, density, SC_TB_BTN_APK, 2,
+                         tb->btn_rects);
 }
 
 static void
@@ -262,13 +339,23 @@ draw_circle_outline(SDL_Renderer *r, float cx, float cy, float radius,
 }
 
 static void
-draw_icon_back(SDL_Renderer *r, SDL_FRect box, float s) {
+draw_icon_menu_bars(SDL_Renderer *r, SDL_FRect box, float s) {
     float cx = box.x + box.w * 0.5f;
     float cy = box.y + box.h * 0.5f;
-    float size = fminf(box.w, box.h) * 0.27f;
-    float t = fmaxf(1.5f, 1.8f * s);
-    draw_thick_line(r, cx + size * 0.35f, cy - size, cx - size * 0.65f, cy, t);
-    draw_thick_line(r, cx - size * 0.65f, cy, cx + size * 0.35f, cy + size, t);
+    float bar_w = fmaxf(8.0f, fminf(box.w, box.h) * 0.52f);
+    float bar_h = fmaxf(2.0f, roundf(1.8f * s));
+    float spacing = fmaxf(4.0f, fminf(box.w, box.h) * 0.20f);
+    float x = (float) (int32_t) (cx - bar_w * 0.5f + 0.5f);
+
+    for (int i = -1; i <= 1; ++i) {
+        SDL_FRect bar = {
+            x,
+            (float) (int32_t) (cy + (float) i * spacing - bar_h * 0.5f + 0.5f),
+            bar_w,
+            bar_h,
+        };
+        SDL_RenderFillRect(r, &bar);
+    }
 }
 
 static void
@@ -281,20 +368,13 @@ draw_icon_home(SDL_Renderer *r, SDL_FRect box, float s) {
 }
 
 static void
-draw_icon_recents(SDL_Renderer *r, SDL_FRect box, float s) {
-    float side = fminf(box.w, box.h) * 0.44f;
-    float x = box.x + (box.w - side) * 0.5f;
-    float y = box.y + (box.h - side) * 0.5f;
-    int px = (int) fmaxf(1.0f, roundf(1.5f * s));
-    for (int i = 0; i < px; ++i) {
-        SDL_FRect rc = {
-            x + (float) i,
-            y + (float) i,
-            side - 2.0f * (float) i,
-            side - 2.0f * (float) i,
-        };
-        SDL_RenderRect(r, &rc);
-    }
+draw_icon_back(SDL_Renderer *r, SDL_FRect box, float s) {
+    float cx = box.x + box.w * 0.5f;
+    float cy = box.y + box.h * 0.5f;
+    float size = fminf(box.w, box.h) * 0.27f;
+    float t = fmaxf(1.5f, 1.8f * s);
+    draw_thick_line(r, cx + size * 0.35f, cy - size, cx - size * 0.65f, cy, t);
+    draw_thick_line(r, cx - size * 0.65f, cy, cx + size * 0.35f, cy + size, t);
 }
 
 static void
@@ -311,7 +391,7 @@ static void
 draw_icon_speaker_sign(SDL_Renderer *r, SDL_FRect box, float s, bool plus) {
     float cx = box.x + box.w * 0.5f;
     float cy = box.y + box.h * 0.5f;
-    float u = fminf(box.w, box.h) * 0.24f;
+    float u = fminf(box.w, box.h) * 0.23f;
     float t = fmaxf(1.5f, 1.6f * s);
 
     // Speaker body (left)
@@ -368,7 +448,6 @@ draw_bitmap_label(SDL_Renderer *r, SDL_FRect box, const char *text) {
         return;
     }
 
-    // 5 cols per char + 1 col spacing
     int cols_total = (int) (len * 5 + (len - 1));
     int ps = (int) ((box.w * 0.74f) / (float) cols_total);
     int ps_h = (int) ((box.h * 0.56f) / 7.0f);
@@ -408,38 +487,58 @@ draw_bitmap_label(SDL_Renderer *r, SDL_FRect box, const char *text) {
 
 void
 sc_toolbar_render(const struct sc_toolbar *tb, SDL_Renderer *renderer) {
-    if (!tb->enabled || tb->bar_rect.w <= 0 || tb->bar_rect.h <= 0) {
+    if (!tb->enabled) {
         return;
     }
 
-    // Background
+    // Dock backgrounds
     SDL_SetRenderDrawColor(renderer, 24, 26, 32, 255);
-    SDL_RenderFillRect(renderer, &tb->bar_rect);
+    if (tb->left_rect.w > 0 && tb->left_rect.h > 0) {
+        SDL_RenderFillRect(renderer, &tb->left_rect);
+    }
+    if (tb->right_rect.w > 0 && tb->right_rect.h > 0) {
+        SDL_RenderFillRect(renderer, &tb->right_rect);
+    }
+    if (tb->bottom_rect.w > 0 && tb->bottom_rect.h > 0) {
+        SDL_RenderFillRect(renderer, &tb->bottom_rect);
+    }
 
-    // Top 1px separator
+    // 1px separators framing the video area
+    float border_px = fmaxf(1.0f, floorf(tb->scale + 0.5f));
     SDL_SetRenderDrawColor(renderer, 48, 54, 68, 255);
-    SDL_FRect border = {
-        tb->bar_rect.x,
-        tb->bar_rect.y,
-        tb->bar_rect.w,
-        fmaxf(1.0f, floorf(tb->scale + 0.5f)),
-    };
-    SDL_RenderFillRect(renderer, &border);
-
-    // Vertical divider between Power/Volume and APK/FILE actions
-    SDL_FRect last_key = tb->btn_rects[SC_TB_BTN_VOL_UP];
-    SDL_FRect first_file = tb->btn_rects[SC_TB_BTN_APK];
-    float div_x = (last_key.x + last_key.w + first_file.x) * 0.5f;
-    SDL_FRect divider = {
-        div_x,
-        last_key.y + 4.0f * tb->scale,
-        fmaxf(1.0f, floorf(tb->scale)),
-        fmaxf(4.0f, last_key.h - 8.0f * tb->scale),
-    };
-    SDL_RenderFillRect(renderer, &divider);
+    if (tb->left_rect.w > border_px && tb->left_rect.h > 0) {
+        SDL_FRect sep_l = {
+            tb->left_rect.x + tb->left_rect.w - border_px,
+            tb->left_rect.y,
+            border_px,
+            tb->left_rect.h,
+        };
+        SDL_RenderFillRect(renderer, &sep_l);
+    }
+    if (tb->right_rect.w > border_px && tb->right_rect.h > 0) {
+        SDL_FRect sep_r = {
+            tb->right_rect.x,
+            tb->right_rect.y,
+            border_px,
+            tb->right_rect.h,
+        };
+        SDL_RenderFillRect(renderer, &sep_r);
+    }
+    if (tb->bottom_rect.w > 0 && tb->bottom_rect.h > border_px) {
+        SDL_FRect sep_b = {
+            tb->bottom_rect.x,
+            tb->bottom_rect.y,
+            tb->bottom_rect.w,
+            border_px,
+        };
+        SDL_RenderFillRect(renderer, &sep_b);
+    }
 
     for (int i = 0; i < SC_TOOLBAR_BUTTON_COUNT; ++i) {
         SDL_FRect rc = tb->btn_rects[i];
+        if (rc.w <= 0 || rc.h <= 0) {
+            continue;
+        }
         bool enabled = is_button_enabled(tb, i);
         bool pressed = enabled && tb->pressed_idx == i;
         bool hovered = enabled && tb->hovered_idx == i;
@@ -476,23 +575,23 @@ sc_toolbar_render(const struct sc_toolbar *tb, SDL_Renderer *renderer) {
         }
 
         switch (i) {
-            case SC_TB_BTN_BACK:
-                draw_icon_back(renderer, rc, tb->scale);
+            case SC_TB_BTN_RECENTS:
+                draw_icon_menu_bars(renderer, rc, tb->scale);
                 break;
             case SC_TB_BTN_HOME:
                 draw_icon_home(renderer, rc, tb->scale);
                 break;
-            case SC_TB_BTN_RECENTS:
-                draw_icon_recents(renderer, rc, tb->scale);
+            case SC_TB_BTN_BACK:
+                draw_icon_back(renderer, rc, tb->scale);
                 break;
             case SC_TB_BTN_POWER:
                 draw_icon_power(renderer, rc, tb->scale);
                 break;
-            case SC_TB_BTN_VOL_DOWN:
-                draw_icon_speaker_sign(renderer, rc, tb->scale, false);
-                break;
             case SC_TB_BTN_VOL_UP:
                 draw_icon_speaker_sign(renderer, rc, tb->scale, true);
+                break;
+            case SC_TB_BTN_VOL_DOWN:
+                draw_icon_speaker_sign(renderer, rc, tb->scale, false);
                 break;
             case SC_TB_BTN_APK:
                 draw_bitmap_label(renderer, rc, "APK");
@@ -509,6 +608,13 @@ sc_toolbar_render(const struct sc_toolbar *tb, SDL_Renderer *renderer) {
 static bool
 point_in_rect(float px, float py, SDL_FRect rc) {
     return px >= rc.x && px < rc.x + rc.w && py >= rc.y && py < rc.y + rc.h;
+}
+
+static bool
+point_in_toolbar(const struct sc_toolbar *tb, float px, float py) {
+    return point_in_rect(px, py, tb->bottom_rect)
+        || point_in_rect(px, py, tb->left_rect)
+        || point_in_rect(px, py, tb->right_rect);
 }
 
 static int
@@ -552,25 +658,27 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event,
             return false;
 
         case SDL_EVENT_MOUSE_MOTION: {
-            float px = event->motion.x * tb->scale;
-            float py = event->motion.y * tb->scale;
-            int hit = point_in_rect(px, py, tb->bar_rect)
+            float density = get_density(tb);
+            float px = event->motion.x * density;
+            float py = event->motion.y * density;
+            int hit = point_in_toolbar(tb, px, py)
                     ? hit_test_button(tb, px, py)
                     : -1;
             if (hit != tb->hovered_idx) {
                 tb->hovered_idx = hit;
                 *needs_redraw = true;
             }
-            return tb->pressed_idx != -1 || point_in_rect(px, py, tb->bar_rect);
+            return tb->pressed_idx != -1 || point_in_toolbar(tb, px, py);
         }
 
         case SDL_EVENT_MOUSE_BUTTON_DOWN: {
             if (event->button.button != SDL_BUTTON_LEFT) {
                 return false;
             }
-            float px = event->button.x * tb->scale;
-            float py = event->button.y * tb->scale;
-            if (!point_in_rect(px, py, tb->bar_rect)) {
+            float density = get_density(tb);
+            float px = event->button.x * density;
+            float py = event->button.y * density;
+            if (!point_in_toolbar(tb, px, py)) {
                 return false;
             }
             int hit = hit_test_button(tb, px, py);
@@ -589,9 +697,10 @@ sc_toolbar_handle_event(struct sc_toolbar *tb, const SDL_Event *event,
             if (event->button.button != SDL_BUTTON_LEFT) {
                 return false;
             }
-            float px = event->button.x * tb->scale;
-            float py = event->button.y * tb->scale;
-            bool in_bar = point_in_rect(px, py, tb->bar_rect);
+            float density = get_density(tb);
+            float px = event->button.x * density;
+            float py = event->button.y * density;
+            bool in_bar = point_in_toolbar(tb, px, py);
             int was_pressed = tb->pressed_idx;
 
             if (was_pressed == -1) {

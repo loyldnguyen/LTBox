@@ -10,7 +10,8 @@
 #include "controller.h"
 #include "file_pusher.h"
 
-#define SC_TOOLBAR_LOGICAL_HEIGHT 48
+#define SC_TOOLBAR_BOTTOM_HEIGHT 48
+#define SC_TOOLBAR_SIDE_WIDTH 52
 #define SC_TOOLBAR_BUTTON_COUNT 8
 
 struct sc_toolbar {
@@ -20,7 +21,9 @@ struct sc_toolbar {
     bool enabled;
     bool camera;
 
-    SDL_FRect bar_rect;
+    SDL_FRect bottom_rect;
+    SDL_FRect left_rect;
+    SDL_FRect right_rect;
     SDL_FRect btn_rects[SC_TOOLBAR_BUTTON_COUNT];
     float scale;
 
@@ -35,7 +38,10 @@ sc_toolbar_init(struct sc_toolbar *tb, SDL_Window *window,
                 bool enabled, bool camera);
 
 uint16_t
-sc_toolbar_get_pixel_height(const struct sc_toolbar *tb);
+sc_toolbar_get_bottom_pixel_height(const struct sc_toolbar *tb);
+
+uint16_t
+sc_toolbar_get_side_pixel_width(const struct sc_toolbar *tb);
 
 void
 sc_toolbar_layout(struct sc_toolbar *tb, uint16_t win_w, uint16_t win_h);

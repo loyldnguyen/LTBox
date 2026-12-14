@@ -63,16 +63,27 @@ sc_screen_set_window_size(struct sc_screen *screen, struct sc_size size) {
 }
 
 static uint16_t
-sc_screen_get_toolbar_height(const struct sc_screen *screen) {
-    return sc_toolbar_get_pixel_height(&screen->toolbar);
+sc_screen_get_toolbar_bottom_height(const struct sc_screen *screen) {
+    return sc_toolbar_get_bottom_pixel_height(&screen->toolbar);
+}
+
+static uint16_t
+sc_screen_get_toolbar_side_width(const struct sc_screen *screen) {
+    return sc_toolbar_get_side_pixel_width(&screen->toolbar);
 }
 
 static struct sc_size
 sc_screen_get_video_area_size(struct sc_screen *screen) {
     struct sc_size window_size = sc_screen_get_window_size(screen);
-    uint16_t toolbar_h = sc_screen_get_toolbar_height(screen);
-    if (window_size.height > toolbar_h) {
-        window_size.height -= toolbar_h;
+    uint32_t side_total = 2u * sc_screen_get_toolbar_side_width(screen);
+    uint16_t bottom_h = sc_screen_get_toolbar_bottom_height(screen);
+    if (window_size.width > side_total) {
+        window_size.width = (uint16_t) (window_size.width - side_total);
+    } else {
+        window_size.width = 1;
+    }
+    if (window_size.height > bottom_h) {
+        window_size.height -= bottom_h;
     } else {
         window_size.height = 1;
     }
@@ -136,11 +147,15 @@ sc_screen_get_optimal_size(struct sc_screen *screen,
         // do not constraint the size
         window_size = current_size;
     } else {
-        uint16_t toolbar_h = sc_screen_get_toolbar_height(screen);
-        uint16_t max_h = display_size.height > toolbar_h
-                       ? display_size.height - toolbar_h
+        uint32_t side_total = 2u * sc_screen_get_toolbar_side_width(screen);
+        uint16_t bottom_h = sc_screen_get_toolbar_bottom_height(screen);
+        uint16_t max_w = display_size.width > side_total
+                       ? (uint16_t) (display_size.width - side_total)
                        : 1;
-        window_size.width = MIN(current_size.width, display_size.width);
+        uint16_t max_h = display_size.height > bottom_h
+                       ? display_size.height - bottom_h
+                       : 1;
+        window_size.width = MIN(current_size.width, max_w);
         window_size.height = MIN(current_size.height, max_h);
     }
 
@@ -173,7 +188,8 @@ sc_screen_get_initial_optimal_size(struct sc_screen *screen) {
     uint16_t req_height = screen->req.height;
 
     struct sc_size window_size;
-    uint16_t toolbar_h = sc_screen_get_toolbar_height(screen);
+    uint16_t side_w = sc_screen_get_toolbar_side_width(screen);
+    uint16_t bottom_h = sc_screen_get_toolbar_bottom_height(screen);
     if (!req_width && !req_height) {
         window_size = sc_screen_get_optimal_size(screen, content_size,
                                                  content_size, true);
@@ -193,7 +209,8 @@ sc_screen_get_initial_optimal_size(struct sc_screen *screen) {
                                / content_size.width;
         }
     }
-    window_size.height += toolbar_h;
+    window_size.width += 2u * side_w;
+    window_size.height += bottom_h;
     return window_size;
 }
 
@@ -295,9 +312,13 @@ static void
 sc_screen_update_content_rect(struct sc_screen *screen) {
     struct sc_size window_size = sc_screen_get_window_size(screen);
     struct sc_size video_area = sc_screen_get_video_area_size(screen);
+    uint16_t side_w = sc_screen_get_toolbar_side_width(screen);
     compute_content_rect(video_area, screen->content_size,
                          screen->is_icon_active, screen->render_fit,
                          &screen->rect);
+    if (2u * side_w < window_size.width) {
+        screen->rect.x += (float) side_w;
+    }
     sc_toolbar_layout(&screen->toolbar, window_size.width, window_size.height);
 }
 
@@ -413,9 +434,13 @@ sc_screen_on_resize(struct sc_screen *screen, const SDL_WindowEvent *event) {
             assert(!(event->data2 & ~0xFFFF));
             uint16_t width = event->data1;
             uint16_t height = event->data2;
-            uint16_t toolbar_h = sc_screen_get_toolbar_height(screen);
-            if (height > toolbar_h) {
-                height -= toolbar_h;
+            uint32_t side_total = 2u * sc_screen_get_toolbar_side_width(screen);
+            uint16_t bottom_h = sc_screen_get_toolbar_bottom_height(screen);
+            if (width > side_total) {
+                width = (uint16_t) (width - side_total);
+            }
+            if (height > bottom_h) {
+                height -= bottom_h;
             }
 
             struct sc_resize_tracker *tracker = &screen->resize_tracker;
@@ -950,7 +975,8 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,
                    struct sc_size new_content_size) {
     assert(screen->video);
 
-    uint16_t toolbar_h = sc_screen_get_toolbar_height(screen);
+    uint16_t side_w = sc_screen_get_toolbar_side_width(screen);
+    uint16_t bottom_h = sc_screen_get_toolbar_bottom_height(screen);
     struct sc_size target_size = new_content_size;
     if (!screen->flex_display) {
         struct sc_size video_size = sc_screen_get_video_area_size(screen);
@@ -962,7 +988,8 @@ resize_for_content(struct sc_screen *screen, struct sc_size old_content_size,
     }
     target_size = sc_screen_get_optimal_size(screen, target_size,
                                              new_content_size, true);
-    target_size.height += toolbar_h;
+    target_size.width += 2u * side_w;
+    target_size.height += bottom_h;
     assert(is_windowed(screen));
     set_aspect_ratio(screen, new_content_size);
     sc_screen_set_window_size(screen, target_size);
@@ -1168,13 +1195,14 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
 
     struct sc_size window_size = sc_screen_get_window_size(screen);
     struct sc_size video_size = sc_screen_get_video_area_size(screen);
-    uint16_t toolbar_h = sc_screen_get_toolbar_height(screen);
+    uint16_t side_w = sc_screen_get_toolbar_side_width(screen);
+    uint16_t bottom_h = sc_screen_get_toolbar_bottom_height(screen);
 
     if (screen->render_fit == SC_RENDER_FIT_UNSCALED) {
         struct sc_size content_size = screen->content_size;
         struct sc_size target_size = {
-            .width = content_size.width,
-            .height = content_size.height + toolbar_h,
+            .width = content_size.width + 2u * side_w,
+            .height = content_size.height + bottom_h,
         };
         set_aspect_ratio(screen, content_size);
         sc_screen_set_window_size(screen, target_size);
@@ -1210,9 +1238,12 @@ sc_screen_resize_to_fit(struct sc_screen *screen) {
         sc_screen_get_optimal_size(screen, video_size, screen->content_size,
                                    false);
     struct sc_size optimal_size = {
-        .width = optimal_video.width,
-        .height = optimal_video.height + toolbar_h,
+        .width = optimal_video.width + 2u * side_w,
+        .height = optimal_video.height + bottom_h,
     };
+    if (optimal_size.width > window_size.width) {
+        optimal_size.width = window_size.width;
+    }
     if (optimal_size.height > window_size.height) {
         optimal_size.height = window_size.height;
     }
@@ -1247,10 +1278,11 @@ sc_screen_resize_to_pixel_perfect(struct sc_screen *screen) {
     }
 
     struct sc_size content_size = screen->content_size;
-    uint16_t toolbar_h = sc_screen_get_toolbar_height(screen);
+    uint16_t side_w = sc_screen_get_toolbar_side_width(screen);
+    uint16_t bottom_h = sc_screen_get_toolbar_bottom_height(screen);
     struct sc_size target_size = {
-        .width = content_size.width,
-        .height = content_size.height + toolbar_h,
+        .width = content_size.width + 2u * side_w,
+        .height = content_size.height + bottom_h,
     };
     set_aspect_ratio(screen, content_size);
     sc_screen_set_window_size(screen, target_size);
@@ -1292,17 +1324,7 @@ sc_screen_handle_event(struct sc_screen *screen, const SDL_Event *event) {
                                                      screen->orientation);
             sc_screen_show_initial_window(screen);
 
-            bool toolbar_redraw = false;
-    bool toolbar_consumed =
-        sc_toolbar_handle_event(&screen->toolbar, event, &toolbar_redraw);
-    if (toolbar_redraw && screen->window_shown) {
-        sc_screen_render(screen, false);
-    }
-    if (toolbar_consumed) {
-        return true;
-    }
-
-    if (sc_screen_is_relative_mode(screen)) {
+            if (sc_screen_is_relative_mode(screen)) {
                 // Capture mouse on start
                 sc_mouse_capture_set_active(&screen->mc, true);
             }
