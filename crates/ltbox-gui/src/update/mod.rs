@@ -445,7 +445,6 @@ impl App {
             }
             // Window chrome (titlebar buttons, drag/resize, persisted geometry) lives in `update_window`.
             Message::Window(m) => return self.update_window(m),
-            Message::WindowResized(w, h) => return self.update_window_resized(w, h),
             Message::WindowMaximized(maximized) => {
                 self.window_maximized = maximized;
             }

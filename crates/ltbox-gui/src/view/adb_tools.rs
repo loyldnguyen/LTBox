@@ -458,7 +458,9 @@ impl App {
                 (!self.adb_tools.scrcpy_running)
                     .then_some(Message::AdbTools(AdbToolsMsg::PickScrcpyBinary)),
             );
-        let mut controls = row![launch_btn].spacing(10).align_y(iced::Alignment::Center);
+        let mut controls = row![launch_btn]
+            .spacing(10)
+            .align_y(iced::Alignment::Center);
         if self.adb_tools.scrcpy_running && self.adb_tools.controls_window_id.is_none() {
             controls = controls.push(
                 m3_outlined_button(self.t("adbtools_controls_open").to_string())

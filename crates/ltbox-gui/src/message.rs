@@ -195,10 +195,6 @@ pub(crate) enum Message {
     AdbTools(AdbToolsMsg),
     DeviceChoice(DeviceChoiceMsg),
     Settings(SettingsMsg),
-    /// Window resized — carries the new logical size from
-    /// `iced::Event::Window(Resized)`. Persisted with throttling so the
-    /// user's preferred geometry survives a restart.
-    WindowResized(f32, f32),
     /// Current host maximized state. Queried from iced because window
     /// events expose resize/move but not a dedicated maximize notification.
     WindowMaximized(bool),
@@ -554,7 +550,6 @@ pub(crate) enum AdbToolsMsg {
     SwitchSlotWithLoader(ltbox_device::edl::FlashSlot, Option<String>),
     SwitchSlotDone(Result<ltbox_device::edl::FlashSlot, String>),
     OpenControlsWindow,
-    CloseControlsWindow,
     QuickInstallApks,
     QuickApksPicked(Option<Vec<String>>),
     QuickPushFiles,

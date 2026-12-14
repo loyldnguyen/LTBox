@@ -334,7 +334,6 @@ impl App {
                 }
                 Task::none()
             }
-            AdbToolsMsg::CloseControlsWindow => self.close_scrcpy_controls_window(),
             AdbToolsMsg::QuickInstallApks => {
                 if self.operation.is_running() {
                     return Task::none();
