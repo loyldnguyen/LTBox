@@ -549,6 +549,26 @@ impl App {
         )
     }
 
+    pub(crate) fn window_title(&self, window: iced::window::Id) -> String {
+        if self.adb_tools.controls_window_id == Some(window) {
+            self.t("adbtools_controls_win_title").to_string()
+        } else {
+            "LTBox".to_string()
+        }
+    }
+
+    pub(crate) fn window_theme(&self, _window: iced::window::Id) -> Theme {
+        self.theme()
+    }
+
+    pub(crate) fn view_for_window(&self, window: iced::window::Id) -> Element<'_, Message> {
+        if self.adb_tools.controls_window_id == Some(window) {
+            self.view_scrcpy_controls_window()
+        } else {
+            self.view()
+        }
+    }
+
     pub(crate) fn theme(&self) -> Theme {
         self.sync_runtime_theme();
         Theme::custom(
@@ -733,9 +753,9 @@ impl App {
         // events don't reach `update` as `Message::Noop`.
         subs.push(iced::event::listen_with(
             |event, status, window_id| match event {
-                iced::Event::Window(iced::window::Event::Opened { .. }) => Some(Message::Window(
-                    WindowMsg::WindowIdReceived(Some(window_id)),
-                )),
+                iced::Event::Window(iced::window::Event::Opened { .. }) => {
+                    Some(Message::Window(WindowMsg::WindowOpened(window_id)))
+                }
                 iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
                     modifiers,
@@ -744,10 +764,15 @@ impl App {
                     Some(Message::FocusMove(modifiers.shift()))
                 }
                 iced::Event::Window(iced::window::Event::Resized(size)) => {
-                    Some(Message::WindowResized(size.width, size.height))
+                    let msg = WindowMsg::WindowResizedFor(window_id, size.width, size.height);
+                    Some(Message::Window(msg))
                 }
                 iced::Event::Window(iced::window::Event::CloseRequested) => {
-                    Some(Message::Window(WindowMsg::WindowClose))
+                    let msg = WindowMsg::WindowCloseRequested(window_id);
+                    Some(Message::Window(msg))
+                }
+                iced::Event::Window(iced::window::Event::Closed) => {
+                    Some(Message::Window(WindowMsg::WindowClosed(window_id)))
                 }
                 _ => None,
             },

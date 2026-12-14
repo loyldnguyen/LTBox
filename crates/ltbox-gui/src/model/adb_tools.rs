@@ -43,6 +43,7 @@ pub(crate) struct AdbToolsState {
     pub(crate) push_files: Vec<String>,
     pub(crate) reboot_after_slot_switch: bool,
     pub(crate) status_notice: Option<String>,
+    pub(crate) controls_window_id: Option<iced::window::Id>,
 }
 
 impl Default for AdbToolsState {
@@ -61,6 +62,7 @@ impl Default for AdbToolsState {
             push_files: Vec::new(),
             reboot_after_slot_switch: true,
             status_notice: None,
+            controls_window_id: None,
         }
     }
 }

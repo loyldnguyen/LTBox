@@ -213,6 +213,10 @@ pub(crate) enum Message {
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum WindowMsg {
     WindowIdReceived(Option<iced::window::Id>),
+    WindowOpened(iced::window::Id),
+    WindowResizedFor(iced::window::Id, f32, f32),
+    WindowCloseRequested(iced::window::Id),
+    WindowClosed(iced::window::Id),
     WindowDrag,
     WindowMinimize,
     WindowToggleMaximize,
@@ -549,6 +553,12 @@ pub(crate) enum AdbToolsMsg {
     SwitchSlot(ltbox_device::edl::FlashSlot),
     SwitchSlotWithLoader(ltbox_device::edl::FlashSlot, Option<String>),
     SwitchSlotDone(Result<ltbox_device::edl::FlashSlot, String>),
+    OpenControlsWindow,
+    CloseControlsWindow,
+    QuickInstallApks,
+    QuickApksPicked(Option<Vec<String>>),
+    QuickPushFiles,
+    QuickPushFilesPicked(Option<Vec<String>>),
 }
 
 #[derive(Debug, Clone)]

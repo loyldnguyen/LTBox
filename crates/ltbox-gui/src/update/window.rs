@@ -9,12 +9,47 @@ impl App {
     pub(crate) fn update_window(&mut self, msg: WindowMsg) -> Task<Message> {
         match msg {
             WindowMsg::WindowIdReceived(id) => {
+                // Ignore reports for the floating scrcpy controls window.
+                if id.is_some() && id == self.adb_tools.controls_window_id {
+                    return Task::none();
+                }
                 // A startup query can finish before the native window opens.
                 // Do not let that empty reply erase the Opened event's ID.
                 self.window_id = id.or(self.window_id);
                 self.window_id
                     .map(|id| iced::window::is_maximized(id).map(Message::WindowMaximized))
                     .unwrap_or_else(Task::none)
+            }
+            WindowMsg::WindowOpened(id) => {
+                if self.adb_tools.controls_window_id == Some(id) {
+                    return Task::none();
+                }
+                self.window_id = Some(id);
+                iced::window::is_maximized(id).map(Message::WindowMaximized)
+            }
+            WindowMsg::WindowResizedFor(id, w, h) => {
+                if self.adb_tools.controls_window_id == Some(id) {
+                    return Task::none();
+                }
+                self.update_window_resized(w, h)
+            }
+            WindowMsg::WindowCloseRequested(id) => {
+                if self.adb_tools.controls_window_id == Some(id) {
+                    self.adb_tools.controls_window_id = None;
+                    return iced::window::close(id);
+                }
+                self.update_window(WindowMsg::WindowClose)
+            }
+            WindowMsg::WindowClosed(id) => {
+                if self.adb_tools.controls_window_id == Some(id) {
+                    self.adb_tools.controls_window_id = None;
+                    return Task::none();
+                }
+                if self.window_id == Some(id) {
+                    self.adb_tools.stop_scrcpy_child();
+                    return iced::exit();
+                }
+                Task::none()
             }
             WindowMsg::WindowDrag => self
                 .window_id
@@ -53,9 +88,13 @@ impl App {
                 self.adb_tools.stop_scrcpy_child();
                 self.konabess.cleanup_prepared();
                 self.persist_settings();
-                self.window_id
+                let close_controls = self
+                    .adb_tools
+                    .controls_window_id
+                    .take()
                     .map(iced::window::close)
-                    .unwrap_or_else(Task::none)
+                    .unwrap_or_else(Task::none);
+                Task::batch([close_controls, iced::exit()])
             }
             WindowMsg::WindowResize(direction) => self
                 .window_id

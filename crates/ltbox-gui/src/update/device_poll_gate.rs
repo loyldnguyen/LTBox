@@ -155,7 +155,9 @@ pub(super) fn defers_message(app: &App, message: &Message) -> bool {
                 | Message::AdbTools(
                     AdbToolsMsg::StartScrcpy
                         | AdbToolsMsg::InstallApks
+                        | AdbToolsMsg::QuickApksPicked(_)
                         | AdbToolsMsg::PushFiles
+                        | AdbToolsMsg::QuickPushFilesPicked(_)
                         | AdbToolsMsg::SwitchSlot(_)
                         | AdbToolsMsg::SwitchSlotWithLoader(..)
                 )

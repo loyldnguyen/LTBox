@@ -128,28 +128,30 @@ impl App {
                 self.adb_tools.scrcpy_running = true;
                 self.adb_tools.status_notice = None;
                 self.error_msg = None;
-                Task::perform(
+                let scrcpy_task = Task::perform(
                     async move {
                         tokio::task::spawn_blocking(move || run_scrcpy_worker(cfg))
                             .await
                             .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
                     },
                     |r| Message::AdbTools(AdbToolsMsg::ScrcpyExited(r)),
-                )
+                );
+                Task::batch([scrcpy_task, self.open_scrcpy_controls_window()])
             }
             AdbToolsMsg::StopScrcpy => {
                 self.adb_tools.stop_scrcpy_child();
-                Task::none()
+                self.close_scrcpy_controls_window()
             }
             AdbToolsMsg::ScrcpyExited(res) => {
                 self.adb_tools.scrcpy_running = false;
                 if let Err(e) = res {
                     self.error_msg = Some(e);
                 }
+                let close_task = self.close_scrcpy_controls_window();
                 if self.can_poll_device() {
-                    return self.update(Message::PollDevice);
+                    return Task::batch([close_task, self.update(Message::PollDevice)]);
                 }
-                Task::none()
+                close_task
             }
             AdbToolsMsg::SendKey(key) => {
                 if self.operation.is_running()
@@ -201,30 +203,8 @@ impl App {
                 Task::none()
             }
             AdbToolsMsg::InstallApks => {
-                if self.operation.is_running() || self.adb_tools.apk_files.is_empty() {
-                    return Task::none();
-                }
-                if !matches!(self.device.connection, ConnectionStatus::Adb) {
-                    self.error_msg = Some(self.t("err_no_adb_device_replug").to_string());
-                    return Task::none();
-                }
                 let paths = self.adb_tools.apk_files.clone();
-                let scrcpy_running = self.adb_tools.scrcpy_running;
-                let scrcpy_path = self.adb_tools.active_scrcpy_path().map(PathBuf::from);
-                let adb_bin = resolve_adb_for_scrcpy(scrcpy_path.as_deref());
-                let serial = self.active_adb_serial();
-                self.adb_tools.status_notice = None;
-                self.begin_op(View::AdbTools);
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            install_apks_worker(paths, scrcpy_running, adb_bin, serial)
-                        })
-                        .await
-                        .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
-                    },
-                    |r| Message::AdbTools(AdbToolsMsg::InstallApksDone(r)),
-                )
+                self.start_install_apks(paths)
             }
             AdbToolsMsg::InstallApksDone(res) => {
                 match res {
@@ -266,30 +246,8 @@ impl App {
                 Task::none()
             }
             AdbToolsMsg::PushFiles => {
-                if self.operation.is_running() || self.adb_tools.push_files.is_empty() {
-                    return Task::none();
-                }
-                if !matches!(self.device.connection, ConnectionStatus::Adb) {
-                    self.error_msg = Some(self.t("err_no_adb_device_replug").to_string());
-                    return Task::none();
-                }
                 let paths = self.adb_tools.push_files.clone();
-                let scrcpy_running = self.adb_tools.scrcpy_running;
-                let scrcpy_path = self.adb_tools.active_scrcpy_path().map(PathBuf::from);
-                let adb_bin = resolve_adb_for_scrcpy(scrcpy_path.as_deref());
-                let serial = self.active_adb_serial();
-                self.adb_tools.status_notice = None;
-                self.begin_op(View::AdbTools);
-                Task::perform(
-                    async move {
-                        tokio::task::spawn_blocking(move || {
-                            push_files_worker(paths, scrcpy_running, adb_bin, serial)
-                        })
-                        .await
-                        .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
-                    },
-                    |r| Message::AdbTools(AdbToolsMsg::PushFilesDone(r)),
-                )
+                self.start_push_files(paths)
             }
             AdbToolsMsg::PushFilesDone(res) => {
                 match res {
@@ -370,7 +328,132 @@ impl App {
                 }
                 Task::none()
             }
+            AdbToolsMsg::OpenControlsWindow => {
+                if self.adb_tools.scrcpy_running {
+                    return self.open_scrcpy_controls_window();
+                }
+                Task::none()
+            }
+            AdbToolsMsg::CloseControlsWindow => self.close_scrcpy_controls_window(),
+            AdbToolsMsg::QuickInstallApks => {
+                if self.operation.is_running() {
+                    return Task::none();
+                }
+                if !matches!(self.device.connection, ConnectionStatus::Adb) {
+                    self.error_msg = Some(self.t("err_no_adb_device_replug").to_string());
+                    return Task::none();
+                }
+                let spec = pickers::FilePickSpec::multi().with_filter("APK", &["apk"]);
+                pickers::pick_files_for(spec, &self.recent_paths, |files| {
+                    Message::AdbTools(AdbToolsMsg::QuickApksPicked(files))
+                })
+            }
+            AdbToolsMsg::QuickApksPicked(files) => {
+                let Some(paths) = files else {
+                    return Task::none();
+                };
+                self.start_install_apks(paths)
+            }
+            AdbToolsMsg::QuickPushFiles => {
+                if self.operation.is_running() {
+                    return Task::none();
+                }
+                if !matches!(self.device.connection, ConnectionStatus::Adb) {
+                    self.error_msg = Some(self.t("err_no_adb_device_replug").to_string());
+                    return Task::none();
+                }
+                let spec = pickers::FilePickSpec::multi();
+                pickers::pick_files_for(spec, &self.recent_paths, |files| {
+                    Message::AdbTools(AdbToolsMsg::QuickPushFilesPicked(files))
+                })
+            }
+            AdbToolsMsg::QuickPushFilesPicked(files) => {
+                let Some(paths) = files else {
+                    return Task::none();
+                };
+                self.start_push_files(paths)
+            }
         }
+    }
+
+    fn open_scrcpy_controls_window(&mut self) -> Task<Message> {
+        if self.adb_tools.controls_window_id.is_some() {
+            return Task::none();
+        }
+        let settings = iced::window::Settings {
+            size: iced::Size::new(460.0, 198.0),
+            resizable: false,
+            decorations: true,
+            level: iced::window::Level::AlwaysOnTop,
+            exit_on_close_request: false,
+            icon: crate::app_window_icon(),
+            ..Default::default()
+        };
+        let (id, open_task) = iced::window::open(settings);
+        self.adb_tools.controls_window_id = Some(id);
+        open_task.discard()
+    }
+
+    fn close_scrcpy_controls_window(&mut self) -> Task<Message> {
+        self.adb_tools
+            .controls_window_id
+            .take()
+            .map(iced::window::close)
+            .unwrap_or_else(Task::none)
+    }
+
+    fn start_install_apks(&mut self, paths: Vec<String>) -> Task<Message> {
+        if self.operation.is_running() || paths.is_empty() {
+            return Task::none();
+        }
+        if !matches!(self.device.connection, ConnectionStatus::Adb) {
+            self.error_msg = Some(self.t("err_no_adb_device_replug").to_string());
+            return Task::none();
+        }
+        let scrcpy_running = self.adb_tools.scrcpy_running;
+        let scrcpy_path = self.adb_tools.active_scrcpy_path().map(PathBuf::from);
+        let adb_bin = resolve_adb_for_scrcpy(scrcpy_path.as_deref());
+        let serial = self.active_adb_serial();
+        self.adb_tools.status_notice = None;
+        self.error_msg = None;
+        self.begin_op(View::AdbTools);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    install_apks_worker(paths, scrcpy_running, adb_bin, serial)
+                })
+                .await
+                .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
+            },
+            |r| Message::AdbTools(AdbToolsMsg::InstallApksDone(r)),
+        )
+    }
+
+    fn start_push_files(&mut self, paths: Vec<String>) -> Task<Message> {
+        if self.operation.is_running() || paths.is_empty() {
+            return Task::none();
+        }
+        if !matches!(self.device.connection, ConnectionStatus::Adb) {
+            self.error_msg = Some(self.t("err_no_adb_device_replug").to_string());
+            return Task::none();
+        }
+        let scrcpy_running = self.adb_tools.scrcpy_running;
+        let scrcpy_path = self.adb_tools.active_scrcpy_path().map(PathBuf::from);
+        let adb_bin = resolve_adb_for_scrcpy(scrcpy_path.as_deref());
+        let serial = self.active_adb_serial();
+        self.adb_tools.status_notice = None;
+        self.error_msg = None;
+        self.begin_op(View::AdbTools);
+        Task::perform(
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    push_files_worker(paths, scrcpy_running, adb_bin, serial)
+                })
+                .await
+                .unwrap_or_else(|_| Err(ltbox_core::i18n::tr("err_task_failed")))
+            },
+            |r| Message::AdbTools(AdbToolsMsg::PushFilesDone(r)),
+        )
     }
 
     fn start_edl_slot_switch(
