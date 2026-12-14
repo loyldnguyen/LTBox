@@ -72,9 +72,10 @@ pub(super) fn blocks_message(msg: &Message) -> bool {
         Message::FlashParts(m) => !matches!(m, FlashPartsMsg::FlashPartsScanDone(_)),
         Message::DumpParts(m) => !matches!(m, DumpPartsMsg::DumpPartsScanDone(_)),
         Message::Reboot(m) => !matches!(m, RebootMsg::RebootDone),
-        Message::AdbTools(m) => {
-            !matches!(m, AdbToolsMsg::ScrcpyExited(_) | AdbToolsMsg::SwitchSlotDone(_))
-        }
+        Message::AdbTools(m) => !matches!(
+            m,
+            AdbToolsMsg::ScrcpyExited(_) | AdbToolsMsg::SwitchSlotDone(_)
+        ),
         Message::Settings(SettingsMsg::CleanupTempFiles | SettingsMsg::SetQcomDriverMode(_))
         | Message::Unroot(_)
         | Message::Sys(_)

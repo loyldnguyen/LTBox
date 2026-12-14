@@ -2,11 +2,11 @@
 //! sub-message enums it wraps, dispatched by `App::update`.
 
 use crate::{
-    AdvAction, ConfirmField, DataMode, DevicePollResult, DeviceRegion, DumpPartsScanResult,
-    Family, FirmwareIdentity, FlashPartsScanResult, FlashTarget, GpuCellKey, Language,
+    AdvAction, ConfirmField, DataMode, DevicePollResult, DeviceRegion, DumpPartsScanResult, Family,
+    FirmwareIdentity, FlashPartsScanResult, FlashTarget, GpuCellKey, Language,
     ManualRollbackEditor, NightlySource, PartsSortColumn, PickerTarget, Provider, RebootTarget,
-    RescueRegion, RollbackSetting, RootMode, SkrootFlavor, SysUpdateAction, ThemeChoice,
-    ThemeSeed, UnrootType, VerChoice, View,
+    RescueRegion, RollbackSetting, RootMode, SkrootFlavor, SysUpdateAction, ThemeChoice, ThemeSeed,
+    UnrootType, VerChoice, View,
 };
 
 #[derive(Debug, Clone)]
