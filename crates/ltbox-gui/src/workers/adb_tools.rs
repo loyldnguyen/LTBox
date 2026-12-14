@@ -97,11 +97,34 @@ pub(crate) fn normalize_scrcpy_candidate(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Find an installed or cached `scrcpy` binary, preferring `custom` if valid.
+fn bundled_scrcpy_candidates(exe_dir: &Path) -> Vec<PathBuf> {
+    let name = exe_name("scrcpy");
+    let mut candidates = vec![exe_dir.join("scrcpy").join(&name)];
+    #[cfg(target_os = "macos")]
+    if let Some(contents_dir) = exe_dir.parent() {
+        let macos_dir = contents_dir.join("Resources").join("scrcpy");
+        candidates.push(macos_dir.join(&name));
+    }
+    candidates
+}
+
+/// Find the custom `scrcpy` binary bundled alongside LTBox, if present.
+fn bundled_scrcpy_binary() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let exe_dir = exe.parent()?;
+    bundled_scrcpy_candidates(exe_dir)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+}
+
+/// Find an installed, bundled, or cached `scrcpy` binary, preferring `custom` if valid.
 pub(crate) fn resolve_scrcpy_binary(custom: Option<&str>) -> Option<PathBuf> {
     if let Some(raw) = custom.map(str::trim).filter(|s| !s.is_empty())
         && let Some(found) = normalize_scrcpy_candidate(Path::new(raw))
     {
+        return Some(found);
+    }
+    if let Some(found) = bundled_scrcpy_binary() {
         return Some(found);
     }
     let name = exe_name("scrcpy");
@@ -974,5 +997,19 @@ mod tests {
             summarize_scrcpy_lines(&[], &stderr, "exit 1"),
             "ERROR: Device is unauthorized"
         );
+    }
+
+    #[test]
+    fn bundled_scrcpy_candidates_include_exe_dir() {
+        let exe_dir = Path::new("/app/Contents/MacOS");
+        let name = exe_name("scrcpy");
+        let candidates = bundled_scrcpy_candidates(exe_dir);
+        let expected_beside = exe_dir.join("scrcpy").join(&name);
+        assert!(candidates.contains(&expected_beside));
+        #[cfg(target_os = "macos")]
+        {
+            let res_dir = Path::new("/app/Contents/Resources/scrcpy");
+            assert!(candidates.contains(&res_dir.join(&name)));
+        }
     }
 }

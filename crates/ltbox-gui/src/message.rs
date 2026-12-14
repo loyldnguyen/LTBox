@@ -195,6 +195,10 @@ pub(crate) enum Message {
     AdbTools(AdbToolsMsg),
     DeviceChoice(DeviceChoiceMsg),
     Settings(SettingsMsg),
+    /// Window resized — carries the new logical size from
+    /// `iced::Event::Window(Resized)`. Persisted with throttling so the
+    /// user's preferred geometry survives a restart.
+    WindowResized(f32, f32),
     /// Current host maximized state. Queried from iced because window
     /// events expose resize/move but not a dedicated maximize notification.
     WindowMaximized(bool),
@@ -209,10 +213,6 @@ pub(crate) enum Message {
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum WindowMsg {
     WindowIdReceived(Option<iced::window::Id>),
-    WindowOpened(iced::window::Id),
-    WindowResizedFor(iced::window::Id, f32, f32),
-    WindowCloseRequested(iced::window::Id),
-    WindowClosed(iced::window::Id),
     WindowDrag,
     WindowMinimize,
     WindowToggleMaximize,
@@ -549,11 +549,6 @@ pub(crate) enum AdbToolsMsg {
     SwitchSlot(ltbox_device::edl::FlashSlot),
     SwitchSlotWithLoader(ltbox_device::edl::FlashSlot, Option<String>),
     SwitchSlotDone(Result<ltbox_device::edl::FlashSlot, String>),
-    OpenControlsWindow,
-    QuickInstallApks,
-    QuickApksPicked(Option<Vec<String>>),
-    QuickPushFiles,
-    QuickPushFilesPicked(Option<Vec<String>>),
 }
 
 #[derive(Debug, Clone)]

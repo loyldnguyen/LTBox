@@ -140,6 +140,24 @@ else
     echo "Icon: no actool (Xcode) — static .icns only; build on macos-26 / Xcode 26 for the dynamic Liquid Glass icon."
 fi
 
+# 4b. Optional bundled custom scrcpy (built in CI or set via SCRCPY_DIST_DIR).
+SCRCPY_DIST_DIR="${SCRCPY_DIST_DIR:-}"
+if [ -n "$SCRCPY_DIST_DIR" ] && [ -d "$SCRCPY_DIST_DIR" ]; then
+    SCRCPY_DEST="$RES/scrcpy"
+    mkdir -p "$SCRCPY_DEST"
+    for f in scrcpy scrcpy-server adb scrcpy.png disconnected.png LICENSE; do
+        if [ -f "$SCRCPY_DIST_DIR/$f" ]; then
+            cp "$SCRCPY_DIST_DIR/$f" "$SCRCPY_DEST/$f"
+        fi
+    done
+    if [ -f "$SCRCPY_DEST/scrcpy" ]; then
+        chmod +x "$SCRCPY_DEST/scrcpy"
+    fi
+    if [ -f "$SCRCPY_DEST/adb" ]; then
+        chmod +x "$SCRCPY_DEST/adb"
+    fi
+fi
+
 # 5. Guard against a non-self-contained bundle: no Homebrew/@rpath/libusb dylib.
 if otool -L "$APP/Contents/MacOS/$BIN_NAME" \
     | tail -n +2 \
@@ -152,9 +170,20 @@ fi
 #    else ad-hoc — arm64 requires at least an ad-hoc signature to run.
 ENTITLEMENTS="$HERE/LTBox.entitlements"
 if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
+    for helper in "$RES/scrcpy/scrcpy" "$RES/scrcpy/adb"; do
+        if [ -f "$helper" ]; then
+            codesign --force --timestamp --options runtime \
+                --sign "$MACOS_SIGN_IDENTITY" "$helper"
+        fi
+    done
     codesign --force --timestamp --options runtime \
         --entitlements "$ENTITLEMENTS" --sign "$MACOS_SIGN_IDENTITY" "$APP"
 else
+    for helper in "$RES/scrcpy/scrcpy" "$RES/scrcpy/adb"; do
+        if [ -f "$helper" ]; then
+            codesign --force --sign - "$helper"
+        fi
+    done
     codesign --force --entitlements "$ENTITLEMENTS" --sign - "$APP"
 fi
 codesign --verify --strict --verbose=2 "$APP"

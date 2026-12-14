@@ -375,6 +375,9 @@ fn main() -> iced::Result {
         }
     }
 
+    let win_icon =
+        iced::window::icon::from_rgba(include_bytes!("../assets/icon_32.bin").to_vec(), 32, 32)
+            .ok();
     // Restore the persisted window geometry, clamped to `MIN_WINDOW_*` so a
     // corrupt or pre-min-size config can't launch a sub-floor window; default
     // size on first run.
@@ -388,17 +391,24 @@ fn main() -> iced::Result {
     // idiomatically; `App::default` reads the same value for its translations.
     theme::set_use_system_font(persisted.use_system_font);
     theme::set_font_family(theme::font_family_for_language(&persisted.language));
+    let window_settings = iced::window::Settings {
+        size: persisted_size,
+        // `MIN_WINDOW_*` is the resize floor. With borderless decorations (Windows /
+        // Linux) the GUI overlays 8 invisible resize handles that emit
+        // `WindowMsg::WindowResize` and call `iced::window::drag_resize`; macOS keeps
+        // native resize. The geometry persists to `PersistedSettings::window_size`
+        // and is restored above on the next launch.
+        min_size: Some(iced::Size::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
+        icon: win_icon,
+        // macOS → native decorations (system title bar + resize); other
+        // platforms → borderless + custom chrome (see SYSTEM_WINDOW_CHROME).
+        decorations: SYSTEM_WINDOW_CHROME,
+        ..Default::default()
+    };
     // Noto subsets are bundled at compile time so cosmic-text can fall back for
     // Hangul / Hanzi glyphs; the same family covers Latin + Cyrillic.
-    let boot = move || {
-        let (mut app, init_task) = App::new();
-        let (main_id, open_task) = iced::window::open(build_main_window_settings(persisted_size));
-        app.window_id = Some(main_id);
-        let opened = open_task.map(|id| Message::Window(WindowMsg::WindowIdReceived(Some(id))));
-        (app, Task::batch([opened, init_task]))
-    };
-    let mut app = iced::daemon(boot, App::update, App::view_for_window)
-        .title(App::window_title)
+    let mut app = iced::application(App::new, App::update, App::view)
+        .title("LTBox")
         // Application id propagates to winit (Wayland `app_id`, X11 `WM_CLASS`) and
         // matches `StartupWMClass=` in the shipped `.desktop` file so GNOME / KDE bind
         // the window to the launcher entry instead of falling back to the binary name.
@@ -407,8 +417,10 @@ fn main() -> iced::Result {
             default_font: theme::default_font(),
             ..iced::Settings::default()
         })
-        .theme(App::window_theme)
-        .subscription(App::subscription);
+        .theme(App::theme)
+        .subscription(App::subscription)
+        .exit_on_close_request(false)
+        .window(window_settings);
     for bytes in [
         include_bytes!("../fonts/noto/NotoSansKR-Regular.subset.otf") as &[u8],
         include_bytes!("../fonts/noto/NotoSansKR-Medium.subset.otf") as &[u8],
@@ -433,28 +445,6 @@ fn main() -> iced::Result {
     let result = app.run();
     settings_store::flush();
     result
-}
-
-pub(crate) fn app_window_icon() -> Option<iced::window::Icon> {
-    iced::window::icon::from_rgba(include_bytes!("../assets/icon_32.bin").to_vec(), 32, 32).ok()
-}
-
-fn build_main_window_settings(size: iced::Size) -> iced::window::Settings {
-    iced::window::Settings {
-        size,
-        // `MIN_WINDOW_*` is the resize floor. With borderless decorations (Windows /
-        // Linux) the GUI overlays 8 invisible resize handles that emit
-        // `WindowMsg::WindowResize` and call `iced::window::drag_resize`; macOS keeps
-        // native resize. The geometry persists to `PersistedSettings::window_size`
-        // and is restored above on the next launch.
-        min_size: Some(iced::Size::new(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)),
-        icon: app_window_icon(),
-        // macOS → native decorations (system title bar + resize); other
-        // platforms → borderless + custom chrome (see SYSTEM_WINDOW_CHROME).
-        decorations: SYSTEM_WINDOW_CHROME,
-        exit_on_close_request: false,
-        ..Default::default()
-    }
 }
 
 /// `<config>/ltbox/logs`, or `<temp>/ltbox-logs` when the config directory

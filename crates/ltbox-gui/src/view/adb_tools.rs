@@ -148,65 +148,6 @@ fn small_key_btn<'a>(label: String, enabled: bool, key: AndroidKey) -> Element<'
         .into()
 }
 
-fn dock_btn<'a>(
-    label: String,
-    enabled: bool,
-    primary: bool,
-    on_press: Message,
-) -> Element<'a, Message> {
-    let content = text(label)
-        .size(theme::text_size::BODY_SMALL)
-        .font(theme::emphasis::medium())
-        .wrapping(iced::widget::text::Wrapping::None);
-    button(
-        container(content)
-            .width(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill),
-    )
-    .width(Length::FillPortion(1))
-    .height(Length::Fixed(34.0))
-    .padding([0, 10])
-    .on_press_maybe(enabled.then_some(on_press))
-    .style(move |t: &Theme, status| {
-        let p = pal_of(t);
-        let disabled = matches!(status, button::Status::Disabled);
-        let alpha = if disabled {
-            0.0
-        } else {
-            theme::state_alpha(status)
-        };
-        let base_bg = if primary {
-            p.primary_container
-        } else {
-            p.surface_container_lowest
-        };
-        let fg = if primary {
-            p.on_primary_container
-        } else {
-            p.on_surface
-        };
-        let border_color = if primary {
-            with_alpha(p.primary, if disabled { 0.3 } else { 0.6 })
-        } else if disabled {
-            with_alpha(p.outline_variant, 0.5)
-        } else {
-            p.outline_variant
-        };
-        button::Style {
-            background: Some(theme::mix_color(base_bg, p.primary, alpha).into()),
-            text_color: if disabled { with_alpha(fg, 0.38) } else { fg },
-            border: iced::Border {
-                color: border_color,
-                width: 1.0,
-                radius: theme::shape::FULL.into(),
-            },
-            ..Default::default()
-        }
-    })
-    .into()
-}
-
 fn file_queue_card(spec: FileQueueCardSpec<'_>) -> Element<'_, Message> {
     let header = row![
         text(spec.title)
@@ -448,26 +389,19 @@ impl App {
                 .on_press_maybe(can_start.then_some(Message::AdbTools(AdbToolsMsg::StartScrcpy)))
         };
 
-        let download_btn = m3_outlined_button(self.t("adbtools_scrcpy_download").to_string())
-            .on_press_maybe(
+        let controls = row![
+            launch_btn,
+            m3_outlined_button(self.t("adbtools_scrcpy_download").to_string()).on_press_maybe(
                 (!busy && !self.adb_tools.scrcpy_downloading && !self.adb_tools.scrcpy_running)
                     .then_some(Message::AdbTools(AdbToolsMsg::DownloadScrcpy)),
-            );
-        let browse_btn = m3_outlined_button(self.t("adbtools_scrcpy_browse").to_string())
-            .on_press_maybe(
+            ),
+            m3_outlined_button(self.t("adbtools_scrcpy_browse").to_string()).on_press_maybe(
                 (!self.adb_tools.scrcpy_running)
                     .then_some(Message::AdbTools(AdbToolsMsg::PickScrcpyBinary)),
-            );
-        let mut controls = row![launch_btn]
-            .spacing(10)
-            .align_y(iced::Alignment::Center);
-        if self.adb_tools.scrcpy_running && self.adb_tools.controls_window_id.is_none() {
-            controls = controls.push(
-                m3_outlined_button(self.t("adbtools_controls_open").to_string())
-                    .on_press(Message::AdbTools(AdbToolsMsg::OpenControlsWindow)),
-            );
-        }
-        controls = controls.push(download_btn).push(browse_btn);
+            ),
+        ]
+        .spacing(10)
+        .align_y(iced::Alignment::Center);
 
         let keys_enabled = adb_ready && !busy;
         let nav_bar = container(
@@ -609,115 +543,5 @@ impl App {
         .width(Length::Fill);
 
         section_card(header.into(), body.into())
-    }
-
-    pub(crate) fn view_scrcpy_controls_window(&self) -> Element<'_, Message> {
-        let busy = self.operation.is_running();
-        let adb_ready = matches!(self.device.connection, ConnectionStatus::Adb);
-        let keys_enabled = adb_ready && !busy;
-
-        let nav_row = row![
-            nav_bar_key_btn(
-                icon::fab_back(),
-                self.t("adbtools_nav_back").to_string(),
-                keys_enabled,
-                AndroidKey::Back,
-            ),
-            nav_bar_key_btn(
-                icon::nav_dashboard(),
-                self.t("adbtools_nav_home").to_string(),
-                keys_enabled,
-                AndroidKey::Home,
-            ),
-            nav_bar_key_btn(
-                icon::win_maximize(),
-                self.t("adbtools_nav_recents").to_string(),
-                keys_enabled,
-                AndroidKey::Recents,
-            ),
-        ]
-        .spacing(8)
-        .width(Length::Fill);
-
-        let hw_row = row![
-            dock_btn(
-                self.t("adbtools_key_power").to_string(),
-                keys_enabled,
-                false,
-                Message::AdbTools(AdbToolsMsg::SendKey(AndroidKey::Power)),
-            ),
-            dock_btn(
-                self.t("adbtools_key_vol_down").to_string(),
-                keys_enabled,
-                false,
-                Message::AdbTools(AdbToolsMsg::SendKey(AndroidKey::VolumeDown)),
-            ),
-            dock_btn(
-                self.t("adbtools_key_vol_up").to_string(),
-                keys_enabled,
-                false,
-                Message::AdbTools(AdbToolsMsg::SendKey(AndroidKey::VolumeUp)),
-            ),
-        ]
-        .spacing(8)
-        .width(Length::Fill);
-
-        let actions_row = row![
-            dock_btn(
-                self.t("adbtools_apk_install").to_string(),
-                keys_enabled,
-                true,
-                Message::AdbTools(AdbToolsMsg::QuickInstallApks),
-            ),
-            dock_btn(
-                self.t("adbtools_controls_push_short").to_string(),
-                keys_enabled,
-                true,
-                Message::AdbTools(AdbToolsMsg::QuickPushFiles),
-            ),
-            dock_btn(
-                self.t("adbtools_scrcpy_stop").to_string(),
-                self.adb_tools.scrcpy_running,
-                false,
-                Message::AdbTools(AdbToolsMsg::StopScrcpy),
-            ),
-        ]
-        .spacing(8)
-        .width(Length::Fill);
-
-        let (status_line, is_error) = if busy {
-            (self.t("adbtools_controls_busy").to_string(), false)
-        } else if let Some(err) = &self.error_msg {
-            (err.clone(), true)
-        } else if let Some(notice) = &self.adb_tools.status_notice {
-            (notice.clone(), false)
-        } else {
-            (self.t("adbtools_nav_title").to_string(), false)
-        };
-
-        let status_label = text(status_line)
-            .size(theme::text_size::LABEL_SMALL)
-            .style(move |t: &Theme| iced::widget::text::Style {
-                color: Some(if is_error {
-                    pal_of(t).error
-                } else {
-                    pal_of(t).on_surface_variant
-                }),
-            })
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
-
-        let content = column![nav_row, hw_row, actions_row, status_label]
-            .spacing(8.0)
-            .width(Length::Fill);
-
-        container(content)
-            .padding(12.0)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|t: &Theme| container::Style {
-                background: Some(pal_of(t).surface.into()),
-                ..Default::default()
-            })
-            .into()
     }
 }

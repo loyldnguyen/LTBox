@@ -182,7 +182,7 @@ jobs:
     needs: release-version
     name: Build ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -301,6 +301,29 @@ jobs:
           AR_aarch64_pc_windows_msvc: llvm-lib
         run: python3 .github/scripts/cache_metrics.py run release-build cargo xwin build --release --locked --target ${{ matrix.target }} -p ltbox-gui
 
+      - name: Cache custom scrcpy deps (win_x86_64)
+        if: matrix.name == 'win_x86_64'
+        uses: actions/cache@v6
+        with:
+          path: vendor/scrcpy/app/deps/work/install
+          key: scrcpy-deps-win64-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
+
+      - name: Build custom scrcpy (win_x86_64)
+        if: matrix.name == 'win_x86_64'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            meson ninja-build cmake pkg-config autoconf automake libtool unzip \
+            mingw-w64 mingw-w64-tools libz-mingw-w64-dev
+          VERSION=v5.1 vendor/scrcpy/release/build_windows.sh 64
+          mkdir -p vendor/scrcpy/app/deps/work/install
+          if [[ ! -f vendor/scrcpy/app/deps/work/install/scrcpy-server ]]; then
+            curl -fsSL -o vendor/scrcpy/app/deps/work/install/scrcpy-server \
+              https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1
+          fi
+          cp vendor/scrcpy/app/deps/work/install/scrcpy-server \
+            vendor/scrcpy/release/work/build-win64/dist/scrcpy-server
+
       - name: Stage artifact
         id: stage
         run: |
@@ -309,6 +332,10 @@ jobs:
           stage_dir="stage/LTBox-${{ matrix.name }}-${tag}"
           mkdir -p "${stage_dir}"
           cp "target/${{ matrix.target }}/release/ltbox.exe" "${stage_dir}/"
+          if [[ "${{ matrix.name }}" == "win_x86_64" ]]; then
+            mkdir -p "${stage_dir}/scrcpy"
+            cp -r vendor/scrcpy/release/work/build-win64/dist/. "${stage_dir}/scrcpy/"
+          fi
           [[ -f README.md ]] && cp README.md "${stage_dir}/"
           [[ -f LICENSE ]]   && cp LICENSE   "${stage_dir}/"
           zip_name="LTBox-${{ matrix.name }}-${tag}.zip"
@@ -346,7 +373,7 @@ jobs:
     name: Build linux_${{ matrix.arch }}
     # Both architectures use Ubuntu 24.04 as the release ABI baseline.
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -420,6 +447,34 @@ jobs:
       - name: Test native Linux packages
         run: bash packaging/linux/test_packages.sh target/${{ matrix.target }}/release/ltbox
 
+      - name: Cache custom scrcpy deps (linux_x86_64)
+        if: matrix.arch == 'x86_64'
+        uses: actions/cache@v6
+        with:
+          path: vendor/scrcpy/app/deps/work/install
+          key: scrcpy-deps-linux-x86_64-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
+
+      - name: Build custom scrcpy (linux_x86_64)
+        if: matrix.arch == 'x86_64'
+        run: |
+          set -euo pipefail
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
+            meson ninja-build cmake nasm autoconf automake libtool unzip \
+            libv4l-dev libasound2-dev libpulse-dev libaudio-dev libfribidi-dev \
+            libjack-dev libsndio-dev libx11-dev libxext-dev libxrandr-dev \
+            libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libdrm-dev libva-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev \
+            libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libthai-dev \
+            libpipewire-0.3-dev libdecor-0-dev liburing-dev
+          VERSION=v5.1 vendor/scrcpy/release/build_linux.sh x86_64
+          mkdir -p vendor/scrcpy/app/deps/work/install
+          if [[ ! -f vendor/scrcpy/app/deps/work/install/scrcpy-server ]]; then
+            curl -fsSL -o vendor/scrcpy/app/deps/work/install/scrcpy-server \
+              https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1
+          fi
+          cp vendor/scrcpy/app/deps/work/install/scrcpy-server \
+            vendor/scrcpy/release/work/build-linux-x86_64/dist/scrcpy-server
+
       - name: Stage artifact
         id: stage
         # tar.gz with `gzip -9` for the Linux artifact: tar
@@ -437,6 +492,10 @@ jobs:
           stage_dir="stage/${stage_basename}"
           mkdir -p "${stage_dir}"
           cp "target/${{ matrix.target }}/release/ltbox" "${stage_dir}/"
+          if [[ "${{ matrix.arch }}" == "x86_64" ]]; then
+            mkdir -p "${stage_dir}/scrcpy"
+            cp -r vendor/scrcpy/release/work/build-linux-x86_64/dist/. "${stage_dir}/scrcpy/"
+          fi
           [[ -f README.md ]] && cp README.md "${stage_dir}/"
           [[ -f LICENSE ]]   && cp LICENSE   "${stage_dir}/"
           tar_name="${stage_basename}.tar.gz"
@@ -486,7 +545,7 @@ jobs:
     # unavailable, make-app.sh still ships the committed misc/macos/AppIcon.icns
     # (static glass), so the icon never regresses to the old art.
     runs-on: macos-26
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CI_CACHE_LABEL: macOS universal dependency cache
     steps:
@@ -532,11 +591,35 @@ jobs:
           fi
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
+      - name: Cache custom scrcpy deps (macos_arm64)
+        uses: actions/cache@v6
+        with:
+          path: vendor/scrcpy/app/deps/work/install
+          key: scrcpy-deps-macos-arm64-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
+
+      - name: Build custom scrcpy (macos_arm64)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          MACOSX_DEPLOYMENT_TARGET: 11.0
+        run: |
+          set -euo pipefail
+          brew install meson ninja cmake pkg-config nasm libiconv zlib automake autoconf libtool
+          VERSION=v5.1 vendor/scrcpy/release/build_macos.sh aarch64
+          mkdir -p vendor/scrcpy/app/deps/work/install
+          if [[ ! -f vendor/scrcpy/app/deps/work/install/scrcpy-server ]]; then
+            curl -fsSL -o vendor/scrcpy/app/deps/work/install/scrcpy-server \
+              https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1
+          fi
+          cp vendor/scrcpy/app/deps/work/install/scrcpy-server \
+            vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy-server
+
       - name: Build universal LTBox.app + tarball
         # make-app.sh builds both Mac arches (LIBUSB_STATIC=1), lipo's the
         # universal binary, assembles + ad-hoc-signs LTBox.app, and packages
         # it as a .tar.gz. No Developer ID here — notarization is optional
         # (set MACOS_SIGN_IDENTITY + add signing secrets to enable it).
+        env:
+          SCRCPY_DIST_DIR: vendor/scrcpy/release/work/build-macos-aarch64/dist
         run: python3 .github/scripts/cache_metrics.py run release-build ./misc/macos/make-app.sh
 
       - name: Stage artifact
