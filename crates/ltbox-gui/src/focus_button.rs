@@ -263,6 +263,18 @@ impl Interaction<'_> {
         ) {
             return Some("remember-edl-loader-switch".into());
         }
+        if matches!(
+            self.action,
+            Some(Message::Settings(crate::SettingsMsg::SetSkipModelCheck(_)))
+        ) {
+            return Some("skip-model-check-switch".into());
+        }
+        if matches!(
+            self.action,
+            Some(Message::Settings(crate::SettingsMsg::SetGithubRelay(_)))
+        ) {
+            return Some("github-relay-switch".into());
+        }
         if matches!(self.action, Some(Message::StartupDisclaimerToggled(_))) {
             return Some("startup-acknowledgement".into());
         }

@@ -180,6 +180,15 @@ pub struct PersistedSettings {
     /// automatically. On by default.
     #[serde(default = "default_remember_edl_loader")]
     pub remember_edl_loader: bool,
+    /// The user's consent to fetch root files through `gh-proxy.com` when
+    /// GitHub is unreachable. Off by default: nothing the relay serves can be
+    /// verified against GitHub.
+    #[serde(default)]
+    pub github_relay_allowed: bool,
+    /// Skip every device-model comparison (firmware, dumped images, backups).
+    /// Off by default: the comparisons are what stops a wrong-model flash.
+    #[serde(default)]
+    pub skip_model_check: bool,
     /// Model name (upper-case) → the loader path that model last completed a
     /// Sahara upload with. Only written after an upload actually succeeded, so
     /// an entry is evidence the loader works on that model, not a guess.
@@ -285,6 +294,8 @@ impl Default for PersistedSettings {
             dark_mode: false,
             recent_paths: RecentPaths::default(),
             remember_edl_loader: default_remember_edl_loader(),
+            github_relay_allowed: false,
+            skip_model_check: false,
             remembered_edl_loaders: BTreeMap::new(),
             qcom_driver_mode: default_qcom_driver_mode(),
             window_size: None,
@@ -624,6 +635,15 @@ mod tests {
         assert!(s.remember_edl_loader);
         assert!(s.remembered_edl_loaders.is_empty());
         assert!(PersistedSettings::default().remember_edl_loader);
+    }
+
+    #[test]
+    fn github_relay_consent_defaults_off() {
+        let s: PersistedSettings = serde_json::from_str(r#"{}"#).unwrap();
+        assert!(!s.github_relay_allowed);
+        assert!(!PersistedSettings::default().github_relay_allowed);
+        assert!(!s.skip_model_check);
+        assert!(!PersistedSettings::default().skip_model_check);
     }
 
     #[test]

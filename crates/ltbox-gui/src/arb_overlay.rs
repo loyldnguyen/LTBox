@@ -61,14 +61,18 @@ pub(crate) fn efisp_suffix_for_vendor_boot(
 }
 
 /// Require positive evidence that this ABL loads efisp.
-pub(crate) fn verify_abl_efisp(path: &std::path::Path) -> Result<(), String> {
+pub(crate) fn verify_abl_efisp(path: &std::path::Path, partition: &str) -> Result<(), String> {
     use ltbox_patch::efisp_load::{EfispLoad, detect};
-    let data =
-        std::fs::read(path).map_err(|_| ltbox_core::i18n::tr("err_abl_efisp_undetermined"))?;
-    match detect(&data) {
+    let load = std::fs::read(path)
+        .map(|data| detect(&data))
+        .unwrap_or_default();
+    match load {
         EfispLoad::Yes => Ok(()),
-        EfispLoad::No => Err(ltbox_core::i18n::tr("err_abl_efisp_not_loaded")),
-        EfispLoad::Undetermined => Err(ltbox_core::i18n::tr("err_abl_efisp_undetermined")),
+        EfispLoad::No => Err(tr_args!("err_device_abl_no_efisp", partition = partition)),
+        EfispLoad::Undetermined => Err(tr_args!(
+            "err_device_abl_efisp_unknown",
+            partition = partition
+        )),
     }
 }
 
@@ -89,7 +93,7 @@ pub(crate) fn dump_verified_active_abl(
                 error = error
             )
         })?;
-    verify_abl_efisp(destination)
+    verify_abl_efisp(destination, &partition)
 }
 
 /// Inspect a Canoe target's `efisp` and, when it is still all-zero, stage the
@@ -137,7 +141,7 @@ fn prepare_canoe_efisp_with(
         .ok_or_else(|| tr_args!("err_no_hardcoded_lun", partition = abl_partition))?;
     let abl_path = work_dir.join("abl.img");
     dump(&abl_partition, &abl_path, abl_lun)?;
-    verify_abl_efisp(&abl_path)?;
+    verify_abl_efisp(&abl_path, &abl_partition)?;
     let dumped_efisp = work_dir.join("efisp.img");
     let efisp_lun = ltbox_core::partition_lun::lun_for_partition("efisp").unwrap_or(4);
     dump("efisp", &dumped_efisp, efisp_lun)?;
@@ -185,8 +189,10 @@ pub(crate) fn fetch_efisp_asset(
         log_tag,
         tr_args!("live_flash_efisp_fetch", variant = suffix)
     );
+    // Safe to relay: the asset is checked against a hash pinned in LTBox.
     let gh = ltbox_core::github::GitHubClient::from_url("github.com/miner7222/gbl_root_baldur")
-        .map_err(|e| tr_args!("err_efisp_github_failed", error = e))?;
+        .map_err(|e| tr_args!("err_efisp_github_failed", error = e))?
+        .with_relay();
     let assets = gh
         .release_by_tag(EFISP_GBL_RELEASE_TAG)
         .map_err(|e| tr_args!("err_efisp_github_failed", error = e))?;
@@ -204,7 +210,7 @@ pub(crate) fn fetch_efisp_asset(
     std::fs::create_dir_all(efi_dir)
         .map_err(|e| tr_args!("err_efisp_work_dir_failed", error = e))?;
     let efi_path = efi_dir.join(&asset_name);
-    ltbox_core::downloader::download_to_file(&asset_url, &efi_path)
+    ltbox_core::github_relay::download_to_file(&asset_url, &efi_path)
         .map_err(|e| tr_args!("err_efisp_download_failed", asset = asset_name, error = e))?;
     verify_efisp_asset(&efi_path, &asset_name)?;
     live!(
@@ -866,8 +872,12 @@ mod abl_preparation_tests {
                 },
                 &mut |_, _| panic!("unverified ABL must not fetch GBL"),
             );
-            assert!(result.is_err());
+            let error = result.unwrap_err();
             let partition = format!("abl{slot}");
+            assert_eq!(
+                error,
+                ltbox_core::tr_args!("err_device_abl_efisp_unknown", partition = partition)
+            );
             assert_eq!(
                 reads,
                 vec![(

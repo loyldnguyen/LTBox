@@ -456,9 +456,18 @@ impl App {
             Some(self.t("settings_remember_loader_help").to_string()),
             remember_loader_control,
         );
+        let skip_model_check_control = settings_switch(self.skip_model_check, |v| {
+            Message::Settings(SettingsMsg::SetSkipModelCheck(v))
+        });
+        let skip_model_check_row = settings_row_with_help(
+            self.t("settings_skip_model_check").to_string(),
+            self.t("settings_skip_model_check_desc").to_string(),
+            Some(self.t("settings_skip_model_check_help").to_string()),
+            skip_model_check_control,
+        );
         let device_card = settings_card(
             self.t("settings_device_connection_title").to_string(),
-            vec![driver_row, remember_loader_row],
+            vec![driver_row, remember_loader_row, skip_model_check_row],
         );
 
         let backup_path = ltbox_core::app_paths::backup_root().display().to_string();
@@ -505,6 +514,20 @@ impl App {
             vec![backup_row, cleanup_row],
         );
 
+        let relay_control = settings_switch(self.github_relay_allowed, |v| {
+            Message::Settings(SettingsMsg::SetGithubRelay(v))
+        });
+        let relay_row = settings_row_with_help(
+            self.t("settings_github_relay").to_string(),
+            self.t("settings_github_relay_desc").to_string(),
+            Some(self.t("settings_github_relay_help").to_string()),
+            relay_control,
+        );
+        let network_card = settings_card(
+            self.t("settings_network_title").to_string(),
+            vec![relay_row],
+        );
+
         let mut cards = column![].spacing(18.0).width(Length::Fill);
         if let Some(banner) = self.driver_install_banner() {
             cards = cards.push(centered_max_width(banner, grid_max_width));
@@ -512,6 +535,7 @@ impl App {
         cards = cards.push(centered_max_width(appearance_card, grid_max_width));
         cards = cards.push(centered_max_width(device_card, grid_max_width));
         cards = cards.push(centered_max_width(files_card, grid_max_width));
+        cards = cards.push(centered_max_width(network_card, grid_max_width));
 
         let body = widget::scrollable(container(cards).padding(24.0).width(Length::Fill))
             .style(m3_scrollable_style)

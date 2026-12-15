@@ -22,8 +22,11 @@ mod rawprogram;
 mod slot_b;
 #[cfg(test)]
 mod test_support;
-pub use firmware_xml::collect_firmware_xmls_for_flash;
+pub use firmware_xml::{
+    RawprogramXml, collect_firmware_sources_for_flash, collect_firmware_xmls_for_flash,
+};
 pub use partition_flash::{PartitionFlash, PartitionFlashError, PartitionOperation};
+pub use rawprogram::RawprogramMode;
 
 /// Target A/B slot for firmware flashing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -266,6 +269,8 @@ pub enum EdlError {
     MultipleDevices,
     #[error("Timed out after {0:?} waiting for a stable EDL port")]
     PortTimeout(Duration),
+    #[error("No EDL port detected within {0:?}")]
+    PortNotSeen(Duration),
     #[error("Cannot prove which EDL device is the chosen one: {0}")]
     TargetNotProven(String),
     #[error(
@@ -758,7 +763,7 @@ fn serial_open_error_hint(port: &str, err: &anyhow::Error) -> String {
 /// 2. Otherwise, return when the same port is seen twice in a row
 ///    (`EDL_STABILITY_INTERVAL` apart).
 ///
-/// Returns [`EdlError::PortTimeout`] once `deadline_exceeded()` trips.
+/// Distinguish a missing port from one that appeared but never stabilized.
 /// Only [`EdlError::PortNotFound`] keeps waiting; every other error returns at once.
 fn wait_for_stable_with<P, F, S, D>(
     mut find_port: F,
@@ -779,6 +784,7 @@ where
         Err(EdlError::PortNotFound) => None,
         Err(error) => return Err(error),
     };
+    let mut seen = initial.is_some();
     if let Some(initial) = initial {
         let mut observed = Duration::ZERO;
         let mut saw_disconnect = false;
@@ -810,6 +816,7 @@ where
         sleep(EDL_STABILITY_INTERVAL);
         match find_port() {
             Ok(port) => {
+                seen = true;
                 if last.as_ref() == Some(&port) {
                     return Ok(port);
                 }
@@ -820,7 +827,11 @@ where
         }
     }
 
-    Err(EdlError::PortTimeout(timeout))
+    Err(if seen {
+        EdlError::PortTimeout(timeout)
+    } else {
+        EdlError::PortNotSeen(timeout)
+    })
 }
 
 /// [`wait_for_stable_with`] over plain port names, for the port-wait tests.
@@ -1521,6 +1532,17 @@ impl EdlSession {
         start_sector: &str,
         num_sectors: usize,
     ) -> Result<()> {
+        self.erase_partition_at_with_start(part_name, lun, start_sector, num_sectors, || {})
+    }
+
+    fn erase_partition_at_with_start(
+        &mut self,
+        part_name: &str,
+        lun: u8,
+        start_sector: &str,
+        num_sectors: usize,
+        mut start: impl FnMut(),
+    ) -> Result<()> {
         live_tr!(
             "EDL",
             "log_edl_erase_part_cmd",
@@ -1555,7 +1577,7 @@ impl EdlSession {
                 lun = lun,
                 start = start_sector
             );
-            qdl::firehose_program_storage_with_progress(
+            qdl::firehose_program_storage_with_callbacks(
                 &mut self.dev,
                 &mut zeros,
                 part_name,
@@ -1566,9 +1588,11 @@ impl EdlSession {
                 |completed, total| {
                     update_flash_progress(&mut last_percent, part_name, completed, total)
                 },
+                start,
             )
             .map_err(|e| EdlError::Session(format!("Zero-fill {part_name} failed: {e}")))?;
         } else {
+            start();
             send_firehose_erase(&mut self.dev, num_sectors, lun, start_sector)
                 .map_err(|e| EdlError::Session(format!("Erase {part_name} failed: {e}")))?;
         }
@@ -1916,7 +1940,7 @@ mod tests {
     }
 
     #[test]
-    fn timeout_returns_port_timeout_error() {
+    fn never_seen_port_has_its_own_timeout() {
         let mut polls_remaining: u32 = 3;
         let err = wait_for_stable_port_with(
             || Err(EdlError::PortNotFound),
@@ -1932,7 +1956,29 @@ mod tests {
             EDL_SESSION_OPEN_TIMEOUT,
         )
         .expect_err("should time out");
-        assert!(matches!(err, EdlError::PortTimeout(_)));
+        assert!(matches!(err, EdlError::PortNotSeen(_)));
+    }
+
+    #[test]
+    fn transient_port_is_remembered_after_it_disappears() {
+        for seen_at in [1, 2] {
+            let mut polls = 0;
+            let sleeps = std::cell::Cell::new(0);
+            let result = wait_for_stable_port_with(
+                || {
+                    polls += 1;
+                    if polls == seen_at {
+                        Ok("COM7".to_owned())
+                    } else {
+                        Err(EdlError::PortNotFound)
+                    }
+                },
+                |_| sleeps.set(sleeps.get() + 1),
+                || sleeps.get() >= 4,
+                EDL_SESSION_OPEN_TIMEOUT,
+            );
+            assert!(matches!(result, Err(EdlError::PortTimeout(_))));
+        }
     }
 }
 

@@ -4,7 +4,7 @@
 //! `ltbox_device::edl`. Outputs land in `cfg.output_dir` (patched root image +
 //! rebuilt vbmeta), then flash pushes them to the active slot.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // fs_err: io::Error Display includes the path, so bare `?` gives readable errors.
 use fs_err as fs;
@@ -26,7 +26,7 @@ pub mod skroot;
 // Flat public API, e.g. `ltbox_patch::root_pipeline::stage_root_manager_apk`.
 pub use apatch::{download_apatch_payload, download_apatch_payload_nightly};
 pub use ksu::{
-    download_ksu_payload, download_ksu_payload_nightly, ksu_gki_branch,
+    download_ksu_payload, download_ksu_payload_nightly, ksu_gki_branch, ksu_kernel_summary,
     normalize_ksu_kernel_version, stage_root_manager_apk,
 };
 pub use magisk::{download_latest_magisk_apk, download_magisk_apk_nightly};
@@ -77,10 +77,8 @@ pub enum RootProvider {
     KernelSULocal,
     KernelSU,
     KernelSUNext,
-    SukiSU,
     BakaSU,
     APatch,
-    FolkPatch,
     Skroot,
 }
 
@@ -190,10 +188,10 @@ pub struct RootPipelineConfig {
     /// GKI mode → patch `boot.img` via `gki::patch_boot` instead of the
     /// Magisk/KSU ramdisk path.
     pub gki_mode: bool,
-    /// APatch / FolkPatch: `.kpm` modules to embed.
+    /// APatch: `.kpm` modules to embed.
     pub kpm_paths: Vec<PathBuf>,
     /// APatch: empty for default signature/UID auth, or an optional user key
-    /// (8..=63 ASCII alphanumeric). Ignored for FolkPatch.
+    /// (8..=63 ASCII alphanumeric).
     pub superkey: String,
     /// Magisk Forks: user-picked variant APK (forks are local-APK-only).
     pub magisk_forks_apk: Option<PathBuf>,
@@ -234,13 +232,8 @@ pub fn provider_workflow(provider: RootProvider) -> Option<(&'static str, &'stat
         RootProvider::MagiskFork | RootProvider::KernelSULocal => return None,
         RootProvider::KernelSU => ("build-manager.yml", "main"),
         RootProvider::KernelSUNext => ("build-manager-ci.yml", "dev"),
-        // SukiSU-Nova replaced `build-manager.yml` with `ci.yml`. Its runs are
-        // built for a Forgejo runner and currently upload no GitHub artifacts,
-        // so the lookup reports no usable nightly until upstream restores them.
-        RootProvider::SukiSU => ("ci.yml", "main"),
         RootProvider::BakaSU => ("build-manager.yml", "main"),
         RootProvider::APatch => ("build.yml", "main"),
-        RootProvider::FolkPatch => ("build.yml", "main"),
         RootProvider::Skroot => return None,
     })
 }
@@ -252,7 +245,6 @@ pub fn provider_workflow(provider: RootProvider) -> Option<(&'static str, &'stat
 pub fn provider_release_workflows(provider: RootProvider) -> &'static [&'static str] {
     match provider {
         RootProvider::KernelSU | RootProvider::BakaSU => &["release.yml", "build-manager.yml"],
-        RootProvider::SukiSU => &["release.yml", "ci.yml"],
         RootProvider::KernelSUNext => &["release.yml", "build-manager-ci.yml"],
         _ => &[],
     }
@@ -263,7 +255,7 @@ pub fn provider_has_nightly_manager(
     provider: RootProvider,
     artifacts: &[ltbox_core::github::WorkflowArtifact],
 ) -> bool {
-    if matches!(provider, RootProvider::APatch | RootProvider::FolkPatch) {
+    if provider == RootProvider::APatch {
         let names: Vec<_> = artifacts
             .iter()
             .map(|artifact| artifact.name.clone())
@@ -290,7 +282,7 @@ pub(super) fn resolve_nightly_run(
             "resolve_nightly_run: no workflow metadata for {provider:?}"
         ))
     })?;
-    let client = GitHubClient::new(repo)?;
+    let client = GitHubClient::new(repo)?.with_relay();
 
     let run_id = match manual_run_id {
         Some(id) => {
@@ -359,22 +351,92 @@ pub fn ensure_nightly_run_id(cfg: &mut RootPipelineConfig) -> Result<()> {
 ///
 /// The run + name form (`/actions/runs/{run}/{name}.zip`) 404s for existing
 /// artifacts, so downloads go through the artifact ID.
-pub(super) fn nightly_artifact_url(repo: &str, artifact_id: u64) -> String {
+fn nightly_artifact_url(repo: &str, artifact_id: u64) -> String {
     format!("https://nightly.link/{repo}/actions/artifacts/{artifact_id}.zip")
 }
 
-/// ID of the artifact called `name` among `run_id`'s `artifacts`. A name that
+/// `gh-proxy.com` URL for the same artifact ZIP. It is a closed third-party
+/// relay, so it is used only through [`download_nightly_artifact`], which
+/// requires the bytes to match the digest GitHub reports.
+fn nightly_fallback_url(repo: &str, artifact_id: u64) -> String {
+    format!(
+        "https://gh-proxy.com/https://api.github.com/repos/{repo}/actions/artifacts/{artifact_id}/zip"
+    )
+}
+
+/// Download a workflow artifact ZIP to `out_path`: `nightly.link` first, then
+/// `gh-proxy.com` when the mirror fails.
+///
+/// The fallback is never trusted on its own. It is tried only when the
+/// artifact metadata carries a well-formed SHA-256 digest, and its bytes reach
+/// `out_path` only after matching that digest. Because of that check it needs
+/// no relay consent while the metadata came from GitHub directly; where GitHub
+/// is blocked the metadata needs [`ltbox_core::github_relay`] consent first.
+pub(super) fn download_nightly_artifact(
+    repo: &str,
+    artifact: &ltbox_core::github::WorkflowArtifact,
+    out_path: &Path,
+) -> Result<()> {
+    download_nightly_artifact_with(
+        repo,
+        artifact,
+        out_path,
+        ltbox_core::downloader::download_to_file,
+    )
+}
+
+fn download_nightly_artifact_with(
+    repo: &str,
+    artifact: &ltbox_core::github::WorkflowArtifact,
+    out_path: &Path,
+    fetch: impl Fn(&str, &Path) -> Result<()>,
+) -> Result<()> {
+    let mirror_error = match fetch(&nightly_artifact_url(repo, artifact.id), out_path) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let name = &artifact.name;
+    let digest = artifact.digest.as_deref();
+    if ltbox_core::crypto::github_sha256_hex(digest).is_none() {
+        return Err(LtboxError::Download(format!(
+            "{mirror_error}; gh-proxy.com fallback not tried: GitHub reports no SHA-256 digest for artifact `{name}`"
+        )));
+    }
+    live_tr!(
+        "Nightly",
+        "log_nightly_mirror_fallback",
+        artifact = name,
+        error = mirror_error
+    );
+    // Verify in a sibling nobody reads, so unverified bytes never sit at
+    // `out_path` even if the cleanup below fails.
+    let mut unverified = out_path.as_os_str().to_owned();
+    unverified.push(".unverified");
+    let unverified = PathBuf::from(unverified);
+    fetch(&nightly_fallback_url(repo, artifact.id), &unverified)
+        .and_then(|()| ltbox_core::crypto::verify_github_sha256_digest(&unverified, digest))
+        .and_then(|()| Ok(fs::rename(&unverified, out_path)?))
+        .map_err(|fallback_error| {
+            let _ = fs::remove_file(&unverified);
+            LtboxError::Download(format!(
+                "{mirror_error}; gh-proxy.com fallback for artifact `{name}`: {fallback_error}"
+            ))
+        })?;
+    live_tr!("Nightly", "log_nightly_fallback_verified", artifact = name);
+    Ok(())
+}
+
+/// The artifact called `name` among `run_id`'s `artifacts`. A name that
 /// cannot be resolved is a hard error: there is no run + name URL fallback.
-pub(super) fn nightly_artifact_id(
-    artifacts: &[ltbox_core::github::WorkflowArtifact],
+pub(super) fn nightly_artifact<'a>(
+    artifacts: &'a [ltbox_core::github::WorkflowArtifact],
     repo: &str,
     run_id: u64,
     name: &str,
-) -> Result<u64> {
+) -> Result<&'a ltbox_core::github::WorkflowArtifact> {
     artifacts
         .iter()
         .find(|artifact| artifact.name == name)
-        .map(|artifact| artifact.id)
         .ok_or_else(|| {
             LtboxError::Download(format!(
                 "{repo} run {run_id}: cannot resolve an artifact ID for `{name}`"
@@ -391,13 +453,10 @@ pub fn provider_repo(provider: RootProvider) -> Option<&'static str> {
         // The old `rifsxd/KernelSU-Next` slug redirects, but its release assets
         // aren't mirrored there.
         RootProvider::KernelSUNext => "KernelSU-Next/KernelSU-Next",
-        // The old `SukiSU-Ultra/SukiSU-Ultra` and `ReSukiSU/ReSukiSU` slugs
-        // redirect on GitHub but not on nightly.link, so artifact downloads
-        // need the current ones.
-        RootProvider::SukiSU => "SukiSU-Nova/SukiSU-Nova",
+        // The old `ReSukiSU/ReSukiSU` slug redirects on GitHub but not on
+        // nightly.link, so artifact downloads need the current one.
         RootProvider::BakaSU => "Baka-SU/BakaSU",
         RootProvider::APatch => "bmax121/APatch",
-        RootProvider::FolkPatch => "LyraVoid/FolkPatch",
         RootProvider::Skroot => "abcz316/SKRoot-linuxKernelRoot",
     })
 }
@@ -627,19 +686,14 @@ pub fn build_patched_artifacts(
                 )
             }
             RootFamily::APatch => {
-                let folkpatch = cfg.provider == RootProvider::FolkPatch;
                 live_tr!(
                     "APatch",
                     "log_apatch_patching_boot",
                     kpm_count = cfg.kpm_paths.len(),
-                    superkey_len = if folkpatch { 0 } else { cfg.superkey.len() }
+                    superkey_len = cfg.superkey.len()
                 );
                 (
-                    if folkpatch {
-                        crate::apatch::patch_folkpatch_boot(&cfg.work_dir, &cfg.kpm_paths)?
-                    } else {
-                        crate::apatch::patch_boot(&cfg.work_dir, &cfg.kpm_paths, &cfg.superkey)?
-                    },
+                    crate::apatch::patch_boot(&cfg.work_dir, &cfg.kpm_paths, &cfg.superkey)?,
                     None,
                 )
             }
@@ -835,8 +889,8 @@ mod root_target_tests {
     #[test]
     fn nightly_url_uses_the_artifact_id() {
         assert_eq!(
-            nightly_artifact_url("LyraVoid/FolkPatch", 11302121949),
-            "https://nightly.link/LyraVoid/FolkPatch/actions/artifacts/11302121949.zip"
+            nightly_artifact_url("bmax121/APatch", 11302121949),
+            "https://nightly.link/bmax121/APatch/actions/artifacts/11302121949.zip"
         );
         let artifact = ltbox_core::github::WorkflowArtifact {
             id: 7,
@@ -847,11 +901,102 @@ mod root_target_tests {
             expires_at: String::new(),
         };
         assert_eq!(
-            nightly_artifact_id(std::slice::from_ref(&artifact), "o/r", 9, "manager").unwrap(),
+            nightly_artifact(std::slice::from_ref(&artifact), "o/r", 9, "manager")
+                .unwrap()
+                .id,
             7
         );
-        let err = nightly_artifact_id(&[artifact], "o/r", 9, "other").unwrap_err();
+        let err = nightly_artifact(&[artifact], "o/r", 9, "other").unwrap_err();
         assert!(err.to_string().contains("run 9") && err.to_string().contains("other"));
+    }
+
+    /// Run the artifact download against a fake transport: `nightly.link`
+    /// fails with a 500 and `gh-proxy.com` serves `proxied`. Returns the
+    /// result, the URLs requested, and whether a download was left behind.
+    fn fallback_download(
+        digest: Option<String>,
+        proxied: &[u8],
+    ) -> (Result<()>, Vec<String>, bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("artifact.zip");
+        let artifact = ltbox_core::github::WorkflowArtifact {
+            id: 7,
+            name: "manager".into(),
+            digest,
+            expired: false,
+            created_at: String::new(),
+            expires_at: String::new(),
+        };
+        let requested = std::cell::RefCell::new(Vec::new());
+        let result = download_nightly_artifact_with("o/r", &artifact, &out, |url, path| {
+            requested.borrow_mut().push(url.to_string());
+            if url.starts_with("https://nightly.link/") {
+                return Err(LtboxError::Download("http status: 500".into()));
+            }
+            fs::write(path, proxied)?;
+            Ok(())
+        });
+        (result, requested.into_inner(), out.exists())
+    }
+
+    #[test]
+    fn nightly_fallback_requires_a_matching_github_digest() {
+        const PROXY_URL: &str =
+            "https://gh-proxy.com/https://api.github.com/repos/o/r/actions/artifacts/7/zip";
+        let payload = b"artifact zip bytes";
+        let hashed = tempfile::NamedTempFile::new().unwrap();
+        fs::write(hashed.path(), payload).unwrap();
+        let good = format!(
+            "sha256:{}",
+            ltbox_core::crypto::sha256_file_hex(hashed.path()).unwrap()
+        );
+
+        let (result, requested, kept) = fallback_download(Some(good.clone()), payload);
+        result.unwrap();
+        assert_eq!(requested.len(), 2);
+        assert_eq!(requested[1], PROXY_URL);
+        assert!(kept);
+
+        // Bytes that do not match the digest are rejected and deleted.
+        let (result, _, kept) = fallback_download(Some(good), b"tampered");
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("http status: 500") && err.contains("SHA-256 mismatch"));
+        assert!(!kept);
+
+        // No usable digest: the proxy is never contacted.
+        for digest in [
+            None,
+            Some("md5:abcd".to_string()),
+            Some("sha256:bad".to_string()),
+        ] {
+            let (result, requested, kept) = fallback_download(digest, payload);
+            assert!(result.unwrap_err().to_string().contains("not tried"));
+            assert_eq!(requested.len(), 1);
+            assert!(!kept);
+        }
+    }
+
+    /// Live contract for the fallback leg alone: with `nightly.link` forced to
+    /// fail, `gh-proxy.com` must serve bytes matching GitHub's digest.
+    #[test]
+    #[ignore = "hits the GitHub API + gh-proxy.com; run manually"]
+    fn gh_proxy_fallback_serves_the_digest_github_reports() {
+        let (repo, run_id) = resolve_nightly_run(RootProvider::KernelSU, None).unwrap();
+        let artifacts = GitHubClient::new(repo)
+            .unwrap()
+            .workflow_artifact_details(run_id)
+            .unwrap();
+        let artifact = nightly_artifact(&artifacts, repo, run_id, "manager").unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let out = temp.path().join("manager.zip");
+        download_nightly_artifact_with(repo, artifact, &out, |url, path| {
+            if url.starts_with("https://nightly.link/") {
+                return Err(LtboxError::Download("forced mirror failure".into()));
+            }
+            ltbox_core::downloader::download_to_file(url, path)
+        })
+        .unwrap();
+        ltbox_core::crypto::verify_github_sha256_digest(&out, artifact.digest.as_deref()).unwrap();
     }
 
     #[test]
@@ -908,10 +1053,8 @@ mod root_target_tests {
             (RootProvider::Magisk, RootFamily::Magisk),
             (RootProvider::KernelSU, RootFamily::KernelSU),
             (RootProvider::KernelSUNext, RootFamily::KernelSU),
-            (RootProvider::SukiSU, RootFamily::KernelSU),
             (RootProvider::BakaSU, RootFamily::KernelSU),
             (RootProvider::APatch, RootFamily::APatch),
-            (RootProvider::FolkPatch, RootFamily::APatch),
             (RootProvider::Skroot, RootFamily::Skroot),
         ];
         let mut failures = Vec::new();

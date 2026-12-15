@@ -15,7 +15,6 @@ on:
     paths-ignore:
       - '*.md'
       - '**/*.md'
-      - 'ObsidianVault/**'
       - 'READMEs/**'
       - 'LICENSE'
   pull_request:
@@ -25,7 +24,6 @@ on:
     paths-ignore:
       - '*.md'
       - '**/*.md'
-      - 'ObsidianVault/**'
       - 'READMEs/**'
       - 'LICENSE'
   workflow_dispatch:
@@ -37,7 +35,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_XWIN_VERSION: "0.23.1"
+  CARGO_XWIN_VERSION: "0.24.2"
   NODE_OPTIONS: --no-deprecation
   RUSTC_WRAPPER: ""
   RUSTFLAGS: -D warnings
@@ -97,7 +95,7 @@ jobs:
           rustup target add x86_64-pc-windows-msvc
 
       - name: Install cargo-xwin
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-xwin@${{ env.CARGO_XWIN_VERSION }}
 
@@ -194,7 +192,7 @@ jobs:
       - name: Install cargo-xwin
         # Pin a known-good release so a surprise upstream behaviour
         # change can't silently re-break the cross build.
-        uses: taiki-e/install-action@v2.90.11
+        uses: taiki-e/install-action@v2.91.1
         with:
           tool: cargo-xwin@${{ env.CARGO_XWIN_VERSION }}
 
@@ -327,6 +325,8 @@ jobs:
             ${{ steps.stage.outputs.zip }}
             ${{ steps.stage.outputs.zip }}.sha256
           if-no-files-found: error
+          # Already zip/gzip-compressed; a second deflate pass only costs time.
+          compression-level: 0
 
       - name: Record Windows cross cache metrics
         if: always()
@@ -490,6 +490,8 @@ jobs:
             ${{ steps.stage.outputs.tarball }}
             ${{ steps.stage.outputs.tarball }}.sha256
           if-no-files-found: error
+          # Already zip/gzip-compressed; a second deflate pass only costs time.
+          compression-level: 0
 
       - name: Record Linux release cache metrics
         if: always()
@@ -619,6 +621,8 @@ jobs:
             ${{ steps.stage.outputs.tarball }}
             ${{ steps.stage.outputs.tarball }}.sha256
           if-no-files-found: error
+          # Already zip/gzip-compressed; a second deflate pass only costs time.
+          compression-level: 0
 
       - name: Record macOS cache metrics
         if: always()
@@ -873,6 +877,9 @@ jobs:
       - name: Download all artifacts
         uses: actions/download-artifact@v8
         with:
+          # Release archives are named `<platform>-<tag>`; this skips the
+          # per-job cache-metrics artifacts the release never publishes.
+          pattern: '*-${{ github.ref_name }}'
           path: artifacts
 
       - name: List artifacts

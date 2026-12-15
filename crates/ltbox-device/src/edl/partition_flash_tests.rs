@@ -1,4 +1,5 @@
 use super::{EdlSession, PartitionFlash, PartitionFlashError};
+use crate::edl::{RawprogramMode, RawprogramXml};
 use qdl::types::{FirehoseConfiguration, QdlBackend, QdlDevice, QdlReadWrite};
 use std::io::{self, BufRead, Cursor, Read, Write};
 use std::path::PathBuf;
@@ -654,9 +655,13 @@ fn rawprogram_efisp_erase_uses_zero_program_but_other_labels_keep_erase() {
         let xml = format!(
             r#"<data><erase label="{label}" physical_partition_number="4" start_sector="64" num_partition_sectors="3" /></data>"#
         );
-        let doc = roxmltree::Document::parse(&xml).unwrap();
-        let node = doc.root_element().first_element_child().unwrap();
-        fixture.session.erase_program_node(&node).unwrap();
+        let path = fixture.dir.join("erase.xml");
+        std::fs::write(&path, xml).unwrap();
+        fixture
+            .session
+            .flash_rawprogram_verbatim(std::slice::from_ref(&path), &[])
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
         let events = fixture.events.lock().unwrap();
         if label == "efisp" {
             assert_eq!(events[0], Event::Program(64, 3));
@@ -755,8 +760,22 @@ fn rawprogram_rejects_later_invalid_inputs_before_any_destructive_command() {
             } else {
                 (vec![first, second], vec![])
             };
+            let sources: Vec<_> = programs
+                .iter()
+                .map(|path| RawprogramXml::read(path).unwrap())
+                .collect();
+            let policy = match mode {
+                "wipe" => RawprogramMode::Wipe,
+                "keep" => RawprogramMode::KeepData,
+                _ => RawprogramMode::Verbatim,
+            };
             assert!(
-                run_rawprogram(&mut fixture, mode, &programs, &patches).is_err(),
+                fixture
+                    .session
+                    .flash_rawprogram_sources(&sources, &patches, policy, None, || panic!(
+                        "preflight failure must not arm ABL restoration"
+                    ))
+                    .is_err(),
                 "{mode}: {invalid}"
             );
             assert!(
@@ -852,4 +871,336 @@ fn rawprogram_rejects_empty_or_non_file_images_before_any_destructive_command() 
             );
         }
     }
+}
+
+#[test]
+fn keep_data_rejects_conflicting_programs_across_xmls_before_any_write() {
+    for (label, lun, start, blocked) in [
+        ("", 4, 160, true),
+        ("cache", 4, 159, true),
+        ("boot_b", 4, 161, true),
+        ("", 4, 158, false),
+        ("cache", 4, 162, false),
+        ("cache", 3, 160, false),
+    ] {
+        for mode in ["keep", "wipe", "verbatim"] {
+            let mut fixture = Fixture::new(512, false, None);
+            let dir = crate::edl::test_support::TempFirmwareDir::new();
+            let raw = rawprogram_fixture(dir.path());
+            let conflict = dir.path().join("second.xml");
+            let protected = dir.path().join("last.xml");
+            std::fs::write(
+                &conflict,
+                format!(
+                    r#"<data>
+                <program label="{label}" filename="image.bin" physical_partition_number="{lun}"
+                    start_sector="{start}" num_partition_sectors="2"/>
+            </data>"#
+                ),
+            )
+            .unwrap();
+            std::fs::write(
+                &protected,
+                r#"<data>
+                <program label="METADATA_b" physical_partition_number="4"
+                    start_sector="160" num_partition_sectors="2"/>
+            </data>"#,
+            )
+            .unwrap();
+            let result = run_rawprogram(&mut fixture, mode, &[raw, conflict, protected], &[]);
+            let events = fixture.events.lock().unwrap();
+            if mode == "keep" && blocked {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("overlaps protected")
+                );
+                assert!(events.is_empty());
+            } else {
+                result.unwrap();
+                assert!(events.contains(&Event::Program(start, 2)));
+            }
+        }
+    }
+}
+
+#[test]
+fn keep_data_protects_erase_only_ranges_across_xmls() {
+    let dir = crate::edl::test_support::TempFirmwareDir::new();
+    let raw = rawprogram_fixture(dir.path());
+    let protected = dir.path().join("protected.xml");
+    std::fs::write(&protected, r#"<data>
+        <erase label="METADATA_b" physical_partition_number="4" start_sector="80" num_partition_sectors="2"/>
+    </data>"#).unwrap();
+    let other = dir.path().join("other.xml");
+    for kind in ["program", "erase"] {
+        let mut fixture = Fixture::new(512, false, None);
+        std::fs::write(&other, format!(r#"<data>
+            <{kind} filename="image.bin" physical_partition_number="4" start_sector="81" num_partition_sectors="1"/>
+        </data>"#)).unwrap();
+        let result = run_rawprogram(
+            &mut fixture,
+            "keep",
+            &[raw.clone(), other.clone(), protected.clone()],
+            &[],
+        );
+        let events = fixture.events.lock().unwrap().clone();
+        if kind == "program" {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("overlaps protected METADATA_b")
+            );
+            assert!(events.is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                events,
+                [Event::Program(64, 1), Event::Payload(vec![0x5a; 512])]
+            );
+        }
+    }
+}
+
+#[test]
+fn keep_data_checks_disk_patch_byte_ranges_before_the_first_write() {
+    let dir = crate::edl::test_support::TempFirmwareDir::new();
+    let raw = rawprogram_fixture(dir.path());
+    let patch = dir.path().join("patch.xml");
+    for (lun, sector, offset, size, blocked) in [
+        (4, 160, 0, 4, true),
+        (4, 159, 509, 4, true),
+        (4, 158, 1024, 4, true),
+        (4, 159, 508, 4, false),
+        (4, 160, 512, 4, false),
+        (3, 160, 0, 4, false),
+        (4, 160, u64::MAX, 4, true),
+        (4, u64::MAX, 512, 4, true),
+        (4, 160, 0, 0, true),
+    ] {
+        std::fs::write(
+            &patch,
+            format!(
+                r#"<data>
+            <patch filename="DISK" physical_partition_number="{lun}" start_sector="{sector}"
+                byte_offset="{offset}" size_in_bytes="{size}" value="1"/>
+        </data>"#
+            ),
+        )
+        .unwrap();
+        let mut fixture = Fixture::new(512, false, None);
+        let result = run_rawprogram(
+            &mut fixture,
+            "keep",
+            std::slice::from_ref(&raw),
+            std::slice::from_ref(&patch),
+        );
+        let events = fixture.events.lock().unwrap().clone();
+        if blocked {
+            assert!(result.is_err());
+            assert!(events.is_empty());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                events.last(),
+                Some(&Event::Patch(sector.to_string(), "1".into()))
+            );
+        }
+    }
+}
+
+#[test]
+fn rawprogram_executes_only_the_selected_and_preflighted_xml() {
+    let mut fixture = Fixture::new(512, false, None);
+    let dir = crate::edl::test_support::TempFirmwareDir::new();
+    rawprogram_fixture(dir.path());
+    let second = dir.path().join("rawprogram2.xml");
+    let entry = |sector| {
+        format!(
+            r#"<data><program filename="image.bin" physical_partition_number="4" start_sector="{sector}" num_partition_sectors="1"/></data>"#
+        )
+    };
+    std::fs::write(&second, entry(80)).unwrap();
+    let (sources, patches) =
+        crate::edl::collect_firmware_sources_for_flash(dir.path(), false).unwrap();
+    std::fs::write(&second, entry(96)).unwrap();
+    let events = fixture.events.clone();
+    fixture
+        .session
+        .flash_rawprogram_sources(&sources, &patches, RawprogramMode::KeepData, None, || {
+            std::fs::write(&second, entry(112)).unwrap();
+            events.lock().unwrap().push(Event::Start);
+        })
+        .unwrap();
+    let events = events.lock().unwrap();
+    assert_eq!(
+        *events,
+        [
+            Event::Start,
+            Event::Program(64, 1),
+            Event::Payload(vec![0x5a; 512]),
+            Event::Program(80, 1),
+            Event::Payload(vec![0x5a; 512])
+        ]
+    );
+}
+
+#[test]
+fn rawprogram_first_mutation_arms_recovery_even_on_transport_failure() {
+    for mode in [
+        RawprogramMode::KeepData,
+        RawprogramMode::Wipe,
+        RawprogramMode::Verbatim,
+    ] {
+        let mut fixture = Fixture::new(512, false, Some(Fault::CommandNak(1)));
+        let dir = crate::edl::test_support::TempFirmwareDir::new();
+        let source = RawprogramXml::read(&rawprogram_fixture(dir.path())).unwrap();
+        let events = fixture.events.clone();
+        let result = fixture
+            .session
+            .flash_rawprogram_sources(&[source], &[], mode, None, || {
+                events.lock().unwrap().push(Event::Start)
+            });
+        assert!(result.is_err());
+        let events = events.lock().unwrap();
+        let mut expected = vec![Event::Start];
+        if mode == RawprogramMode::Wipe {
+            expected.push(Event::Erase(160, 1));
+        }
+        expected.push(Event::Program(64, 1));
+        assert_eq!(*events, expected);
+    }
+}
+
+#[test]
+fn rawprogram_only_notifies_for_a_real_erase_or_disk_patch() {
+    for (raw, patch, expected) in [
+        (
+            r#"<erase physical_partition_number="4" start_sector="160" num_partition_sectors="1"/>"#,
+            "",
+            vec![Event::Start, Event::Erase(160, 1)],
+        ),
+        (
+            r#"<erase label="efisp" physical_partition_number="4" start_sector="160" num_partition_sectors="1"/>"#,
+            "",
+            vec![
+                Event::Start,
+                Event::Program(160, 1),
+                Event::Payload(vec![0; 512]),
+            ],
+        ),
+        (
+            "",
+            r#"<patch filename="DISK" physical_partition_number="4" start_sector="0" size_in_bytes="4" value="1"/>"#,
+            vec![Event::Start, Event::Patch("0".into(), "1".into())],
+        ),
+        (
+            r#"<program label="userdata" physical_partition_number="4" start_sector="160" num_partition_sectors="1"/>"#,
+            r#"<patch filename="image.bin"/>"#,
+            vec![],
+        ),
+    ] {
+        let mut fixture = Fixture::new(512, false, None);
+        let dir = crate::edl::test_support::TempFirmwareDir::new();
+        dir.write("rawprogram.xml", &format!("<data>{raw}</data>"));
+        dir.write("patch.xml", &format!("<data>{patch}</data>"));
+        let (sources, patches) =
+            crate::edl::collect_firmware_sources_for_flash(dir.path(), false).unwrap();
+        let events = fixture.events.clone();
+        fixture
+            .session
+            .flash_rawprogram_sources(&sources, &patches, RawprogramMode::KeepData, None, || {
+                events.lock().unwrap().push(Event::Start)
+            })
+            .unwrap();
+        assert_eq!(*events.lock().unwrap(), expected);
+    }
+}
+
+#[test]
+fn rawprogram_sends_verified_abl_even_after_same_size_replacement() {
+    for mode in [RawprogramMode::KeepData, RawprogramMode::Wipe] {
+        let mut fixture = Fixture::new(512, false, None);
+        let dir = crate::edl::test_support::TempFirmwareDir::new();
+        let verified = [0x5a; 512];
+        dir.write_bytes("abl.elf", &verified);
+        dir.write("rawprogram4.xml", r#"<data>
+            <erase label="cache" physical_partition_number="4" start_sector="80" num_partition_sectors="1"/>
+            <program label="abl_a" filename="abl.elf" physical_partition_number="4" start_sector="64" num_partition_sectors="1"/>
+        </data>"#);
+        let source = RawprogramXml::read(&dir.path().join("rawprogram4.xml")).unwrap();
+        fixture
+            .session
+            .flash_rawprogram_sources(&[source], &[], mode, Some(&verified), || {
+                dir.write_bytes("abl.elf", &[0x33; 512]);
+            })
+            .unwrap();
+        assert_eq!(
+            *fixture.events.lock().unwrap(),
+            [
+                Event::Erase(80, 1),
+                Event::Program(64, 1),
+                Event::Payload(verified.to_vec())
+            ]
+        );
+    }
+}
+
+#[test]
+fn rawprogram_rejects_incomplete_verified_abl_before_any_write() {
+    for (length, offset, sectors) in [
+        (None, 0, 2),
+        (Some(512), 0, 2),
+        (Some(1024), 1, 2),
+        (Some(1024), 0, 1),
+    ] {
+        let mut fixture = Fixture::new(512, false, None);
+        let dir = crate::edl::test_support::TempFirmwareDir::new();
+        let verified = [0x5a; 1024];
+        if let Some(length) = length {
+            dir.write_bytes("abl.elf", &verified[..length]);
+        }
+        dir.write("rawprogram4.xml", &format!(r#"<data>
+            <erase label="cache" physical_partition_number="4" start_sector="80" num_partition_sectors="1"/>
+            <program label="abl_a" filename="abl.elf" physical_partition_number="4" start_sector="64"
+                num_partition_sectors="{sectors}" file_sector_offset="{offset}"/>
+        </data>"#));
+        let source = RawprogramXml::read(&dir.path().join("rawprogram4.xml")).unwrap();
+        let result = fixture.session.flash_rawprogram_sources(
+            &[source],
+            &[],
+            RawprogramMode::KeepData,
+            Some(&verified),
+            || panic!("unexpected write"),
+        );
+        assert!(result.is_err());
+        assert!(fixture.events.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn rawprogram_refuses_to_pad_an_image_truncated_after_preflight() {
+    let mut fixture = Fixture::new(512, false, None);
+    let dir = crate::edl::test_support::TempFirmwareDir::new();
+    let source = RawprogramXml::read(&rawprogram_fixture(dir.path())).unwrap();
+    // The wipe pre-erase is the first mutation. Change the next input
+    // after planning so even a nonempty file cannot silently become zeros.
+    let result = fixture.session.flash_rawprogram_sources(
+        &[source],
+        &[],
+        RawprogramMode::Wipe,
+        None,
+        || {
+            std::fs::write(dir.path().join("image.bin"), [1]).unwrap();
+        },
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("changed after preflight")
+    );
+    assert_eq!(*fixture.events.lock().unwrap(), [Event::Erase(160, 1)]);
 }

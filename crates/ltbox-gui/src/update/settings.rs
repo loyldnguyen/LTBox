@@ -100,6 +100,26 @@ impl App {
                 self.persist_settings();
                 Task::none()
             }
+            SettingsMsg::SetSkipModelCheck(skip) => {
+                // A running worker reads the flag as it goes; never change the
+                // rules of an operation that has already started.
+                if self.skip_model_check == skip || self.operation.is_running() {
+                    return Task::none();
+                }
+                self.skip_model_check = skip;
+                ltbox_core::model::set_skip_model_check(skip);
+                self.persist_settings();
+                Task::none()
+            }
+            SettingsMsg::SetGithubRelay(allowed) => {
+                if self.github_relay_allowed == allowed {
+                    return Task::none();
+                }
+                self.github_relay_allowed = allowed;
+                ltbox_core::github_relay::set_allowed(allowed);
+                self.persist_settings();
+                Task::none()
+            }
             SettingsMsg::OpenBackupFolder => {
                 let path = ltbox_core::app_paths::backup_root();
                 if let Err(error) = std::fs::create_dir_all(&path) {
