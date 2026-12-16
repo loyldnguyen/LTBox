@@ -275,15 +275,13 @@ jobs:
           AR_aarch64_pc_windows_msvc: llvm-lib
         run: python3 .github/scripts/cache_metrics.py run release-build cargo xwin build --release --locked --target ${{ matrix.target }} -p ltbox-gui
 
-      - name: Cache custom scrcpy deps (win_x86_64)
-        if: matrix.name == 'win_x86_64'
+      - name: Cache custom scrcpy deps (win64)
         uses: actions/cache@v6
         with:
           path: vendor/scrcpy/app/deps/work/install
           key: scrcpy-deps-win64-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
 
-      - name: Build custom scrcpy (win_x86_64)
-        if: matrix.name == 'win_x86_64'
+      - name: Build custom scrcpy (win64)
         run: |
           set -euo pipefail
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
@@ -306,10 +304,8 @@ jobs:
           stage_dir="stage/LTBox-${{ matrix.name }}-${tag}"
           mkdir -p "${stage_dir}"
           cp "target/${{ matrix.target }}/release/ltbox.exe" "${stage_dir}/"
-          if [[ "${{ matrix.name }}" == "win_x86_64" ]]; then
-            mkdir -p "${stage_dir}/scrcpy"
-            cp -r vendor/scrcpy/release/work/build-win64/dist/. "${stage_dir}/scrcpy/"
-          fi
+          mkdir -p "${stage_dir}/scrcpy"
+          cp -r vendor/scrcpy/release/work/build-win64/dist/. "${stage_dir}/scrcpy/"
           [[ -f README.md ]] && cp README.md "${stage_dir}/"
           [[ -f LICENSE ]]   && cp LICENSE   "${stage_dir}/"
           zip_name="LTBox-${{ matrix.name }}-${tag}.zip"
@@ -423,33 +419,51 @@ jobs:
       - name: Test native Linux packages
         run: bash packaging/linux/test_packages.sh target/${{ matrix.target }}/release/ltbox
 
-      - name: Cache custom scrcpy deps (linux_x86_64)
-        if: matrix.arch == 'x86_64'
+      - name: Cache custom scrcpy deps (linux_${{ matrix.arch }})
         uses: actions/cache@v6
         with:
           path: vendor/scrcpy/app/deps/work/install
-          key: scrcpy-deps-linux-x86_64-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
+          key: scrcpy-deps-linux-${{ matrix.arch }}-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
 
-      - name: Build custom scrcpy (linux_x86_64)
-        if: matrix.arch == 'x86_64'
+      - name: Build custom scrcpy (linux_${{ matrix.arch }})
         run: |
           set -euo pipefail
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-            meson ninja-build cmake nasm autoconf automake libtool unzip \
-            libv4l-dev libasound2-dev libpulse-dev libaudio-dev libfribidi-dev \
-            libjack-dev libsndio-dev libx11-dev libxext-dev libxrandr-dev \
-            libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
-            libdrm-dev libva-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev \
-            libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libthai-dev \
+          pkgs=(
+            meson ninja-build cmake autoconf automake libtool unzip wget
+            libv4l-dev libasound2-dev libpulse-dev libaudio-dev libfribidi-dev
+            libjack-dev libsndio-dev libx11-dev libxext-dev libxrandr-dev
+            libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev
+            libdrm-dev libva-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev
+            libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libthai-dev
             libpipewire-0.3-dev libdecor-0-dev liburing-dev
-          VERSION=v5.1 vendor/scrcpy/release/build_linux.sh x86_64
+          )
+          scrcpy_arch="x86_64"
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            scrcpy_arch="aarch64"
+          else
+            pkgs+=(nasm)
+          fi
+          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${pkgs[@]}"
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            # Google platform-tools has no Linux arm64 adb binary; bypass adb_linux.sh
+            # with a temporary placeholder so arm64 uses system adb on PATH.
+            mkdir -p vendor/scrcpy/app/deps/work/install/adb-linux
+            touch vendor/scrcpy/app/deps/work/install/adb-linux/adb
+            chmod +x vendor/scrcpy/app/deps/work/install/adb-linux/adb
+          fi
+          VERSION=v5.1 vendor/scrcpy/release/build_linux.sh "${scrcpy_arch}"
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            rm -rf vendor/scrcpy/app/deps/work/install/adb-linux
+            rm -f "vendor/scrcpy/release/work/build-linux-${scrcpy_arch}/dist/adb"
+          fi
+          file "vendor/scrcpy/release/work/build-linux-${scrcpy_arch}/dist/scrcpy"
           mkdir -p vendor/scrcpy/app/deps/work/install
           if [[ ! -f vendor/scrcpy/app/deps/work/install/scrcpy-server ]]; then
             curl -fsSL -o vendor/scrcpy/app/deps/work/install/scrcpy-server \
               https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1
           fi
           cp vendor/scrcpy/app/deps/work/install/scrcpy-server \
-            vendor/scrcpy/release/work/build-linux-x86_64/dist/scrcpy-server
+            "vendor/scrcpy/release/work/build-linux-${scrcpy_arch}/dist/scrcpy-server"
 
       - name: Stage artifact
         id: stage
@@ -468,10 +482,12 @@ jobs:
           stage_dir="stage/${stage_basename}"
           mkdir -p "${stage_dir}"
           cp "target/${{ matrix.target }}/release/ltbox" "${stage_dir}/"
-          if [[ "${{ matrix.arch }}" == "x86_64" ]]; then
-            mkdir -p "${stage_dir}/scrcpy"
-            cp -r vendor/scrcpy/release/work/build-linux-x86_64/dist/. "${stage_dir}/scrcpy/"
+          scrcpy_arch="x86_64"
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            scrcpy_arch="aarch64"
           fi
+          mkdir -p "${stage_dir}/scrcpy"
+          cp -r "vendor/scrcpy/release/work/build-linux-${scrcpy_arch}/dist/." "${stage_dir}/scrcpy/"
           [[ -f README.md ]] && cp README.md "${stage_dir}/"
           [[ -f LICENSE ]]   && cp LICENSE   "${stage_dir}/"
           tar_name="${stage_basename}.tar.gz"
