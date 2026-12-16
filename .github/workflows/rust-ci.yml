@@ -525,10 +525,58 @@ jobs:
       - name: Build custom scrcpy (macos_x86_64)
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_UPGRADE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
           MACOSX_DEPLOYMENT_TARGET: 11.0
         run: |
           set -euo pipefail
-          brew install meson ninja cmake pkg-config nasm libiconv zlib automake autoconf libtool wget
+          if python3 -m pip install --help | grep -q -- --break-system-packages; then
+            python3 -m pip install --user --break-system-packages meson ninja
+          else
+            python3 -m pip install --user meson ninja
+          fi
+          py_bin="$(python3 -c 'import site; print(site.USER_BASE)')/bin"
+          tool_bin="${HOME}/.local/bin"
+          mkdir -p "${tool_bin}"
+          export PATH="${py_bin}:${tool_bin}:${PATH}"
+          if ! command -v pkg-config >/dev/null 2>&1 && command -v pkgconf >/dev/null 2>&1; then
+            ln -sf "$(command -v pkgconf)" "${tool_bin}/pkg-config"
+          fi
+          if ! command -v wget >/dev/null 2>&1; then
+            cat > "${tool_bin}/wget" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          url=""
+          out=""
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              -O) out="$2"; shift 2 ;;
+              *) url="$1"; shift ;;
+            esac
+          done
+          if [[ -n "${out}" ]]; then
+            exec curl -fsSL -o "${out}" "${url}"
+          else
+            exec curl -fsSLO "${url}"
+          fi
+          EOF
+            chmod +x "${tool_bin}/wget"
+          fi
+          missing_brew=()
+          command -v cmake >/dev/null 2>&1 || missing_brew+=(cmake)
+          command -v pkg-config >/dev/null 2>&1 || missing_brew+=(pkg-config)
+          command -v nasm >/dev/null 2>&1 || missing_brew+=(nasm)
+          command -v autoconf >/dev/null 2>&1 || missing_brew+=(autoconf)
+          command -v automake >/dev/null 2>&1 || missing_brew+=(automake)
+          command -v glibtoolize >/dev/null 2>&1 || missing_brew+=(libtool)
+          if (( ${#missing_brew[@]} > 0 )); then
+            brew install "${missing_brew[@]}"
+          fi
+          meson --version
+          ninja --version
+          cmake --version
+          pkg-config --version
+          nasm -v
           VERSION=v5.1 vendor/scrcpy/release/build_macos.sh x86_64
           file vendor/scrcpy/release/work/build-macos-x86_64/dist/scrcpy
           otool -L vendor/scrcpy/release/work/build-macos-x86_64/dist/scrcpy
@@ -616,6 +664,8 @@ jobs:
       - name: Build universal custom scrcpy (macos_arm64 + x86_64)
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_UPGRADE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
           MACOSX_DEPLOYMENT_TARGET: 11.0
         run: |
           set -euo pipefail
