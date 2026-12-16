@@ -509,8 +509,40 @@ jobs:
           retention-days: 14
 
 
+  build-scrcpy-macos-x86_64:
+    name: Build scrcpy (macos_x86_64)
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache custom scrcpy deps (macos_x86_64)
+        uses: actions/cache@v6
+        with:
+          path: vendor/scrcpy/app/deps/work/install
+          key: scrcpy-deps-macos-x86_64-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
+
+      - name: Build custom scrcpy (macos_x86_64)
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          MACOSX_DEPLOYMENT_TARGET: 11.0
+        run: |
+          set -euo pipefail
+          brew install meson ninja cmake pkg-config nasm libiconv zlib automake autoconf libtool wget
+          VERSION=v5.1 vendor/scrcpy/release/build_macos.sh x86_64
+          file vendor/scrcpy/release/work/build-macos-x86_64/dist/scrcpy
+          otool -L vendor/scrcpy/release/work/build-macos-x86_64/dist/scrcpy
+
+      - name: Upload x86_64 scrcpy slice
+        uses: actions/upload-artifact@v7
+        with:
+          name: scrcpy-macos-x86_64
+          path: vendor/scrcpy/release/work/build-macos-x86_64/dist/scrcpy
+          if-no-files-found: error
+          retention-days: 1
+
   build-macos:
-    needs: release-version
+    needs: [release-version, build-scrcpy-macos-x86_64]
     name: Build macos_universal
     # macos-26 is the Apple Silicon (arm64) runner; the x86_64 slice
     # cross-builds on it natively (Apple clang + the universal SDK), so one
@@ -569,20 +601,35 @@ jobs:
           fi
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
+      - name: Download custom scrcpy (macos_x86_64)
+        uses: actions/download-artifact@v8
+        with:
+          name: scrcpy-macos-x86_64
+          path: scrcpy-x86_64-bin
+
       - name: Cache custom scrcpy deps (macos_arm64)
         uses: actions/cache@v6
         with:
           path: vendor/scrcpy/app/deps/work/install
           key: scrcpy-deps-macos-arm64-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
 
-      - name: Build custom scrcpy (macos_arm64)
+      - name: Build universal custom scrcpy (macos_arm64 + x86_64)
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
           MACOSX_DEPLOYMENT_TARGET: 11.0
         run: |
           set -euo pipefail
-          brew install meson ninja cmake pkg-config nasm libiconv zlib automake autoconf libtool
+          brew install meson ninja cmake pkg-config nasm libiconv zlib automake autoconf libtool wget
           VERSION=v5.1 vendor/scrcpy/release/build_macos.sh aarch64
+          lipo -create \
+            vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy \
+            scrcpy-x86_64-bin/scrcpy \
+            -output vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy.universal
+          mv vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy.universal \
+            vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy
+          chmod +x vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy
+          lipo -archs vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy
+          lipo -archs vendor/scrcpy/release/work/build-macos-aarch64/dist/adb
           mkdir -p vendor/scrcpy/app/deps/work/install
           if [[ ! -f vendor/scrcpy/app/deps/work/install/scrcpy-server ]]; then
             curl -fsSL -o vendor/scrcpy/app/deps/work/install/scrcpy-server \
