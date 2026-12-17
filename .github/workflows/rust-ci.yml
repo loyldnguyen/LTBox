@@ -570,164 +570,13 @@ jobs:
           name: scrcpy-macos-x86_64
           path: vendor/scrcpy/release/work/build-macos-x86_64/dist/scrcpy
           if-no-files-found: error
-          retention-days: 1
-
-  build-macos:
-    needs: [release-version, build-scrcpy-macos-x86_64]
-    name: Build macos_universal
-    # macos-26 is the Apple Silicon (arm64) runner; the x86_64 slice
-    # cross-builds on it natively (Apple clang + the universal SDK), so one
-    # runner produces the lipo'd universal binary. macOS needs no apt-style
-    # native deps — libusb is vendored static (LIBUSB_STATIC=1), Metal and
-    # the rest are system frameworks. Free runner minutes for public repos.
-    # macos-26 (Xcode 26) is used so make-app.sh can compile the dynamic Liquid
-    # Glass icon (AppIcon.icon -> Assets.car + CFBundleIconName) with `actool`,
-    # which ships in every Xcode 26 — no Icon Composer needed. If actool is ever
-    # unavailable, make-app.sh still ships the committed misc/macos/AppIcon.icns
-    # (static glass), so the icon never regresses to the old art.
-    runs-on: macos-26
-    timeout-minutes: 60
-    env:
-      CI_CACHE_LABEL: macOS universal dependency cache
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust (toolchain pinned by rust-toolchain.toml)
-        # rustup is preinstalled on the macOS runner; `rustup show` triggers the
-        # toml-driven 1.100.1 install, then add both Mac targets so
-        # make-app.sh can lipo a universal binary.
-        run: |
-          rustup show
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
-
-      - name: Identify Apple toolchain for dependency cache
-        run: |
-          apple_tools="$( { xcodebuild -version; xcrun --show-sdk-version; xcrun --show-sdk-path; clang --version; } | shasum -a 256 | cut -d ' ' -f 1)"
-          echo "APPLE_TOOLCHAIN_KEY=${apple_tools}" >> "${GITHUB_ENV}"
-
-      - name: Start cache restore timer
-        run: python3 .github/scripts/cache_metrics.py start dependency-cache-restore
-
-      - name: macOS dependency target cache
-        id: macos-cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: macos-universal-release-v1
-          key: ${{ env.APPLE_TOOLCHAIN_KEY }}
-          cache-targets: true
-          cache-workspace-crates: false
-          cache-bin: false
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Finish cache restore timer
-        run: python3 .github/scripts/cache_metrics.py finish dependency-cache-restore
-
-      - name: Resolve release tag or commit
-        id: meta
-        run: |
-          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
-            tag="${GITHUB_REF_NAME}"
-          else
-            tag="${GITHUB_SHA:0:7}"
-          fi
-          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-
-      - name: Download custom scrcpy (macos_x86_64)
-        uses: actions/download-artifact@v8
-        with:
-          name: scrcpy-macos-x86_64
-          path: scrcpy-x86_64-bin
-
-      - name: Cache custom scrcpy deps (macos_arm64)
-        uses: actions/cache@v6
-        with:
-          path: vendor/scrcpy/app/deps/work/install
-          key: scrcpy-deps-macos-arm64-v5.1-${{ hashFiles('vendor/scrcpy/app/deps/*.sh') }}
-
-      - name: Build universal custom scrcpy (macos_arm64 + x86_64)
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: 1
-          HOMEBREW_NO_INSTALL_UPGRADE: 1
-          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
-          MACOSX_DEPLOYMENT_TARGET: 11.0
-        run: |
-          set -euo pipefail
-          brew install meson ninja cmake pkg-config nasm libiconv zlib automake autoconf libtool wget
-          VERSION=v5.1 vendor/scrcpy/release/build_macos.sh aarch64
-          lipo -create \
-            vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy \
-            scrcpy-x86_64-bin/scrcpy \
-            -output vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy.universal
-          mv vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy.universal \
-            vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy
-          chmod +x vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy
-          lipo -archs vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy
-          lipo -archs vendor/scrcpy/release/work/build-macos-aarch64/dist/adb
-          mkdir -p vendor/scrcpy/app/deps/work/install
-          if [[ ! -f vendor/scrcpy/app/deps/work/install/scrcpy-server ]]; then
-            curl -fsSL -o vendor/scrcpy/app/deps/work/install/scrcpy-server \
-              https://github.com/Genymobile/scrcpy/releases/download/v5.1/scrcpy-server-v5.1
-          fi
-          cp vendor/scrcpy/app/deps/work/install/scrcpy-server \
-            vendor/scrcpy/release/work/build-macos-aarch64/dist/scrcpy-server
-
-      - name: Build universal LTBox.app + tarball
-        # make-app.sh builds both Mac arches (LIBUSB_STATIC=1), lipo's the
-        # universal binary, assembles + ad-hoc-signs LTBox.app, and packages
-        # it as a .tar.gz. No Developer ID here — notarization is optional
-        # (set MACOS_SIGN_IDENTITY + add signing secrets to enable it).
-        env:
-          SCRCPY_DIST_DIR: vendor/scrcpy/release/work/build-macos-aarch64/dist
-        run: python3 .github/scripts/cache_metrics.py run release-build ./misc/macos/make-app.sh
-
-      - name: Stage artifact
-        id: stage
-        # make-app.sh already produced a tarball of the ad-hoc-signed .app
-        # (signature lives inside the bundle, so it survives tar). Just rename
-        # it to the tagged convention and checksum it.
-        run: |
-          set -euo pipefail
-          tag="${{ steps.meta.outputs.tag }}"
-          tar_name="LTBox-macos_universal-${tag}.tar.gz"
-          mv "dist/macos/LTBox-macos-universal.tar.gz" "${tar_name}"
-          shasum -a 256 "${tar_name}" | awk '{print $1"  "$2}' > "${tar_name}.sha256"
-          echo "tarball=${tar_name}" >> "${GITHUB_OUTPUT}"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos_universal-${{ steps.meta.outputs.tag }}
-          path: |
-            ${{ steps.stage.outputs.tarball }}
-            ${{ steps.stage.outputs.tarball }}.sha256
-          if-no-files-found: error
-          # Already zip/gzip-compressed; a second deflate pass only costs time.
-          compression-level: 0
-
-      - name: Record macOS cache metrics
-        if: always()
-        continue-on-error: true
-        env:
-          TARGET_CACHE_HIT: ${{ steps.macos-cache.outputs.cache-hit }}
-        run: python3 .github/scripts/cache_metrics.py report target
-
-      - name: Upload cache measurements
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: macos-cache-metrics
-          path: ${{ runner.temp }}/cache-metrics/
-          retention-days: 14
-
+          retention-days: 7
 
   test-macos:
-    # macOS test gate — distinct from the universal packaging job so validation
-    # can run in parallel with the slower two-slice release build. Both Mac
-    # slices of the universal binary are tested natively: arm64 on macos-26 and
-    # x86_64 on macos-26-intel. (macos-26 = the Apple Silicon image; the bare
-    # `macos-26` label is arm64. macos-26-intel = the standard x64 image —
-    # macos-26-large is the separate "larger" x64 runner.) Standard runners are
-    # free for public repos.
+    # macOS test gate. Only the Intel runner (macos-26-intel) is used: on this
+    # fork the Apple Silicon `macos-26` runners sat queued for hours and blocked
+    # every run. The arm64 slice shares the same cfg(target_os = "macos") code
+    # and is built and smoke-tested locally with misc/macos/build-local.sh.
     name: Test macos_${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -737,7 +586,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: arm64,  runner: macos-26,       target: aarch64-apple-darwin }
           - { arch: x86_64, runner: macos-26-intel, target: x86_64-apple-darwin }
     steps:
       - uses: actions/checkout@v7
@@ -775,8 +623,7 @@ jobs:
       - name: cargo clippy (native macOS)
         # Lints the cfg(target_os = "macos") paths that the Windows-targeted
         # clippy job never sees. The cfg is identical for both Apple targets,
-        # so linting once on the arm64 leg is enough.
-        if: ${{ matrix.arch == 'arm64' }}
+        # so linting on the Intel leg covers the arm64 slice too.
         run: python3 .github/scripts/cache_metrics.py run clippy cargo clippy --workspace --all-targets --locked
 
       - name: cargo test --workspace
@@ -946,7 +793,7 @@ jobs:
 
   release:
     name: Draft GitHub Release
-    needs: [release-version, fmt-clippy, cargo-deny, build-windows, build-linux, build-macos, test, test-linux, test-macos]
+    needs: [release-version, fmt-clippy, cargo-deny, build-windows, build-linux, test, test-linux, test-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -976,5 +823,6 @@ jobs:
             artifacts/**/LTBox-win_x86_64-*.zip.sha256
             artifacts/**/LTBox-linux_x86_64-*.tar.gz
             artifacts/**/LTBox-linux_x86_64-*.tar.gz.sha256
-            artifacts/**/LTBox-macos_universal-*.tar.gz
-            artifacts/**/LTBox-macos_universal-*.tar.gz.sha256
+          # The macOS universal tarball is built locally with
+          # misc/macos/build-local.sh and uploaded to this draft by hand
+          # (LTBox-macos_universal-<tag>.tar.gz plus its .sha256).
