@@ -38,10 +38,11 @@ else
         export CFLAGS='-static-libgcc -static'
         export CXXFLAGS="$CFLAGS"
         export LDFLAGS='-static-libgcc -static'
-    elif [[ "$HOST" == "macos" ]]
-    then
-        export PKG_CONFIG_PATH="/opt/homebrew/opt/zlib/lib/pkgconfig"
     fi
+    # macOS: link the system zlib (/usr/lib/libz.1.dylib, present on every
+    # supported macOS). Homebrew's static zlib is built for the build host's
+    # macOS version, not MACOSX_DEPLOYMENT_TARGET, and only exists on Apple
+    # Silicon Homebrew, so the arm64 and x86_64 slices used to differ.
 
     export PKG_CONFIG_PATH="$INSTALL_DIR/$DIRNAME/lib/pkgconfig:$PKG_CONFIG_PATH"
 
