@@ -1386,6 +1386,7 @@
   "err_adbtools_scrcpy_launch_failed": "Erreur scrcpy : {error}",
   "err_adbtools_scrcpy_not_found": "scrcpy introuvable. Téléchargez-le ou sélectionnez le binaire.",
   "err_adbtools_slot_needs_device": "Connectez l’appareil en ADB, Fastboot ou EDL pour changer de slot.",
+  "err_adbtools_device_unauthorized": "L’appareil {serial} n’est pas autorisé. Autorisez le débogage USB sur l’appareil, puis réessayez.",
   "err_adbtools_slot_switch_failed": "Échec du passage au slot {slot} via EDL : {error}",
   "flash_confirm_erase_frp": "Effacer FRP",
   "flash_confirm_slot": "Slot cible",

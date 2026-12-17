@@ -1386,6 +1386,7 @@
   "err_adbtools_scrcpy_launch_failed": "scrcpy エラー：{error}",
   "err_adbtools_scrcpy_not_found": "scrcpy が見つかりません。先にダウンロードまたは指定してください。",
   "err_adbtools_slot_needs_device": "スロット切り替えには ADB、Fastboot、または EDL 接続が必要です。",
+  "err_adbtools_device_unauthorized": "デバイス {serial} は未承認です。デバイスで USB デバッグを許可してから再試行してください。",
   "err_adbtools_slot_switch_failed": "EDL での {slot} への切り替えに失敗：{error}",
   "flash_confirm_erase_frp": "FRP を消去",
   "flash_confirm_slot": "対象スロット",

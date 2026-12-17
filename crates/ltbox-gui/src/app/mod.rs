@@ -270,7 +270,7 @@ pub(crate) struct App {
     /// Friendly name captured with the model so the guide subtitle survives
     /// a disconnect while the dialog remains open.
     pub(crate) dual_usb_help_name: String,
-    /// Newest stable release (not prerelease/draft) on `miner7222/LTBox` whose
+    /// Newest stable release (not prerelease/draft) on `loyldnguyen/LTBox` (`UPDATE_REPO`) whose
     /// semver is strictly greater than the running build's. `None` before the
     /// probe lands or when already up to date. Drives the sidebar "Update
     /// available" pill.

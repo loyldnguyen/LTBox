@@ -244,51 +244,41 @@ fn clean_non_empty(value: Option<&str>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-fn find_serial_with_state(
-    entries: &[(String, String)],
-    wanted: Option<&str>,
-    target_state: &str,
-) -> Option<String> {
-    let serial = wanted?;
-    for (candidate, state) in entries {
-        if candidate == serial && state == target_state {
-            return Some(candidate.clone());
-        }
-    }
-    None
-}
-
+/// Pick the adb serial scrcpy should mirror.
+///
+/// When LTBox has a selected device, only that serial is ever used: another
+/// online device is never substituted for it. Without a selection, a single
+/// online device is used; several are left for scrcpy (`-d`) to reject rather
+/// than mirroring an arbitrary one.
 fn select_adb_device_serial(
     entries: &[(String, String)],
     preferred: Option<&str>,
 ) -> AdbDeviceProbe {
-    let wanted = clean_non_empty(preferred);
-    if let Some(found) = find_serial_with_state(entries, wanted.as_deref(), "device") {
-        return AdbDeviceProbe::Ready(found);
+    if let Some(wanted) = clean_non_empty(preferred) {
+        return match entries.iter().find(|(serial, _)| *serial == wanted) {
+            Some((serial, state)) if state == "device" => AdbDeviceProbe::Ready(serial.clone()),
+            Some((serial, state)) if state == "unauthorized" => {
+                AdbDeviceProbe::Unauthorized(serial.clone())
+            }
+            _ => AdbDeviceProbe::Empty,
+        };
     }
 
-    let mut online: Vec<&str> = Vec::new();
-    for (serial, state) in entries {
-        if state == "device" {
-            online.push(serial.as_str());
-        }
+    let online: Vec<&str> = entries
+        .iter()
+        .filter(|(_, state)| state == "device")
+        .map(|(serial, _)| serial.as_str())
+        .collect();
+    match online.as_slice() {
+        [only] => AdbDeviceProbe::Ready((*only).to_string()),
+        [] => entries
+            .iter()
+            .find(|(_, state)| state == "unauthorized")
+            .map_or(AdbDeviceProbe::Empty, |(serial, _)| {
+                AdbDeviceProbe::Unauthorized(serial.clone())
+            }),
+        _ => AdbDeviceProbe::Empty,
     }
-    if online.len() == 1 {
-        return AdbDeviceProbe::Ready(online[0].to_string());
-    }
-
-    if let Some(found) = find_serial_with_state(entries, wanted.as_deref(), "unauthorized") {
-        return AdbDeviceProbe::Unauthorized(found);
-    }
-    for (candidate, state) in entries {
-        if state == "unauthorized" {
-            return AdbDeviceProbe::Unauthorized(candidate.clone());
-        }
-    }
-    if let Some(first) = online.first() {
-        return AdbDeviceProbe::Ready((*first).to_string());
-    }
-    AdbDeviceProbe::Empty
 }
 
 fn prepare_adb_for_scrcpy(
@@ -338,8 +328,8 @@ fn prepare_adb_for_scrcpy(
 
     if let Some(serial) = last_unauth {
         return Err(tr_args!(
-            "err_adbtools_scrcpy_launch_failed",
-            error = format!("device {serial} is unauthorized; allow USB debugging on the device")
+            "err_adbtools_device_unauthorized",
+            serial = serial
         ));
     }
     Ok(fallback)
@@ -561,13 +551,30 @@ mod tests {
             select_adb_device_serial(&entries, Some("HA12345")),
             AdbDeviceProbe::Ready("HA12345".to_string())
         );
+        // The selected device is never swapped for another online one.
         assert_eq!(
             select_adb_device_serial(&entries, Some("SER2")),
+            AdbDeviceProbe::Unauthorized("SER2".to_string())
+        );
+        assert_eq!(
+            select_adb_device_serial(&entries, Some("MISSING")),
+            AdbDeviceProbe::Empty
+        );
+        assert_eq!(
+            select_adb_device_serial(&entries, None),
             AdbDeviceProbe::Ready("HA12345".to_string())
         );
         assert_eq!(
             select_adb_device_serial(&[("SER2".to_string(), "unauthorized".to_string())], None),
             AdbDeviceProbe::Unauthorized("SER2".to_string())
+        );
+        let two_online = [
+            ("A".to_string(), "device".to_string()),
+            ("B".to_string(), "device".to_string()),
+        ];
+        assert_eq!(
+            select_adb_device_serial(&two_online, None),
+            AdbDeviceProbe::Empty
         );
     }
 

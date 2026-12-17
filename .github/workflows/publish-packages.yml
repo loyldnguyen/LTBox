@@ -46,10 +46,6 @@ jobs:
             nfpm_arch: amd64
             deb_arch: amd64
             rpm_arch: x86_64
-          - release_arch: arm64
-            nfpm_arch: arm64
-            deb_arch: arm64
-            rpm_arch: aarch64
     steps:
       - uses: actions/checkout@v7
         with:
@@ -350,7 +346,6 @@ jobs:
           mkdir -p release-sidecars
           for asset in \
             "LTBox-win_x86_64-${TAG}.zip.sha256" \
-            "LTBox-win_arm64-${TAG}.zip.sha256" \
             "LTBox-macos_universal-${TAG}.tar.gz.sha256"
           do
             gh release download "${TAG}" \
@@ -367,7 +362,6 @@ jobs:
           python3 packaging/render_manifests.py \
             --tag "${TAG}" \
             --win-x86-64-sidecar "release-sidecars/LTBox-win_x86_64-${TAG}.zip.sha256" \
-            --win-arm64-sidecar "release-sidecars/LTBox-win_arm64-${TAG}.zip.sha256" \
             --macos-universal-sidecar "release-sidecars/LTBox-macos_universal-${TAG}.tar.gz.sha256" \
             --output-dir rendered
           ruby -c rendered/homebrew/Casks/ltbox.rb

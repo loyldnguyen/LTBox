@@ -19,3 +19,6 @@ CLAUDE.md
 /DESIGN.md
 desktop.ini
 .DS_Store
+
+# docker buildx --output
+/out

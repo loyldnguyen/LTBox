@@ -1386,6 +1386,7 @@
   "err_adbtools_scrcpy_launch_failed": "Ошибка scrcpy: {error}",
   "err_adbtools_scrcpy_not_found": "scrcpy не найден. Сначала скачайте его или укажите путь.",
   "err_adbtools_slot_needs_device": "Подключите устройство в режиме ADB, Fastboot или EDL.",
+  "err_adbtools_device_unauthorized": "Устройство {serial} не авторизовано. Разрешите отладку по USB на устройстве и повторите попытку.",
   "err_adbtools_slot_switch_failed": "Не удалось переключить слот на {slot} через EDL: {error}",
   "flash_confirm_erase_frp": "Стереть FRP",
   "flash_confirm_slot": "Целевой слот",

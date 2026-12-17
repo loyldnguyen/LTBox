@@ -152,8 +152,8 @@ pub(crate) const SYSTEM_WINDOW_CHROME: bool = cfg!(target_os = "macos");
 /// Cursor-drag resize emits `Event::Window(Resized)` continuously.
 const WINDOW_SIZE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Upstream repo for the status-bar update affordance.
-const UPDATE_REPO: &str = "miner7222/LTBox";
+/// Release repo (this fork) for the status-bar update affordance.
+const UPDATE_REPO: &str = "loyldnguyen/LTBox";
 
 /// Background probe for the status-bar update affordance: the latest
 /// non-draft, non-prerelease release (via `/releases?per_page=100`) whose

@@ -50,7 +50,6 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--tag", required=True)
     parser.add_argument("--win-x86-64-sidecar", required=True, type=Path)
-    parser.add_argument("--win-arm64-sidecar", required=True, type=Path)
     parser.add_argument("--macos-universal-sidecar", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     args = parser.parse_args()
@@ -62,16 +61,12 @@ def main() -> None:
 
     names = {
         "win_x86_64": f"LTBox-win_x86_64-{args.tag}.zip",
-        "win_arm64": f"LTBox-win_arm64-{args.tag}.zip",
         "macos_universal": f"LTBox-macos_universal-{args.tag}.tar.gz",
     }
     replacements = {
         "VERSION": version,
         "WIN_X86_64_SHA256": sidecar_sha256(
             args.win_x86_64_sidecar, names["win_x86_64"]
-        ),
-        "WIN_ARM64_SHA256": sidecar_sha256(
-            args.win_arm64_sidecar, names["win_arm64"]
         ),
         "MACOS_UNIVERSAL_SHA256": sidecar_sha256(
             args.macos_universal_sidecar, names["macos_universal"]

@@ -53,7 +53,7 @@ class PackagingTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sidecar_sha256(sidecar, "expected.zip")
             replacements = {"VERSION": "3.2.8", "WIN_X86_64_SHA256": "a" * 64,
-                            "WIN_ARM64_SHA256": "b" * 64, "MACOS_UNIVERSAL_SHA256": "c" * 64}
+                            "MACOS_UNIVERSAL_SHA256": "c" * 64}
             for source in ["scoop/ltbox.json.tmpl", "homebrew/Casks/ltbox.rb.tmpl"]:
                 output = root / Path(source).stem
                 render(Path(__file__).parent / source, output, replacements)

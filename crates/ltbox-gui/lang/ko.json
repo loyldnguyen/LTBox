@@ -1386,6 +1386,7 @@
   "err_adbtools_scrcpy_launch_failed": "scrcpy 실행 실패: {error}",
   "err_adbtools_scrcpy_not_found": "scrcpy가 없습니다. 먼저 다운로드하거나 파일을 지정하세요.",
   "err_adbtools_slot_needs_device": "슬롯을 전환하려면 ADB, Fastboot 또는 EDL 모드로 연결하세요.",
+  "err_adbtools_device_unauthorized": "기기 {serial}이(가) 승인되지 않았습니다. 기기에서 USB 디버깅을 허용한 뒤 다시 시도하세요.",
   "err_adbtools_slot_switch_failed": "EDL로 활성 슬롯을 {slot}(으)로 전환 실패: {error}",
   "flash_confirm_erase_frp": "FRP 삭제",
   "flash_confirm_slot": "대상 슬롯",

@@ -6,9 +6,9 @@ use iced::widget::{self, column, container, row, text};
 use iced::{Element, Length, Theme};
 use theme::mix_color;
 
-const GITHUB_URL: &str = "https://github.com/miner7222/LTBox";
+const GITHUB_URL: &str = "https://github.com/loyldnguyen/LTBox";
 const WIKI_URL: &str = "https://miner7222.github.io/ltbox";
-const ISSUES_URL: &str = "https://github.com/miner7222/LTBox/issues";
+const ISSUES_URL: &str = "https://github.com/loyldnguyen/LTBox/issues";
 
 impl App {
     pub(crate) fn view_about(&self) -> Element<'_, Message> {

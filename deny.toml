@@ -18,6 +18,11 @@ ignore = [
     # own timestamps to jiff/time would not remove it. Revisit when adb_client
     # drops chrono.
     "RUSTSEC-2026-0543", # chrono unmaintained (required by adb_client 4)
+    # `fips204` < 0.5.1 possible 32-bit overflow in ML-DSA verification; no
+    # triggering input is known and it does not help forge signatures under an
+    # honest key. Pinned to 0.4.x by the avbtool-rs v0.2.0 git dependency, so
+    # `cargo update` cannot reach 0.5.1. Remove once avbtool-rs moves to >= 0.5.1.
+    "RUSTSEC-2026-0682", # fips204 ML-DSA verify overflow via avbtool-rs
 ]
 
 [bans]

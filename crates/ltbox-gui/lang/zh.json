@@ -1386,6 +1386,7 @@
   "err_adbtools_scrcpy_launch_failed": "scrcpy 启动失败：{error}",
   "err_adbtools_scrcpy_not_found": "未找到 scrcpy，请先下载或手动选择路径。",
   "err_adbtools_slot_needs_device": "请将设备连接至 ADB、Fastboot 或 EDL 模式以切换槽位。",
+  "err_adbtools_device_unauthorized": "设备 {serial} 未授权。请在设备上允许 USB 调试后重试。",
   "err_adbtools_slot_switch_failed": "通过 EDL 切换活动槽位至 {slot} 失败：{error}",
   "flash_confirm_erase_frp": "清除 FRP",
   "flash_confirm_slot": "目标槽位",

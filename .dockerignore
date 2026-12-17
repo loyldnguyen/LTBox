@@ -1,0 +1,17 @@
+# Keep the build context small: target/ alone is several GB.
+.git
+target
+dist
+stage
+out
+packaging-stage
+test-packages
+**/.DS_Store
+vendor/scrcpy/app/deps/work
+vendor/scrcpy/release/work
+*.img
+*.zip
+*.apk
+backup*/
+output*/
+.claude

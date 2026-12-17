@@ -1386,6 +1386,7 @@
   "err_adbtools_scrcpy_launch_failed": "scrcpy failed: {error}",
   "err_adbtools_scrcpy_not_found": "scrcpy executable not found. Download scrcpy or browse for it first.",
   "err_adbtools_slot_needs_device": "Connect the device in ADB, Fastboot, or EDL mode to switch the active slot.",
+  "err_adbtools_device_unauthorized": "Device {serial} is unauthorized. Allow USB debugging on the device, then try again.",
   "err_adbtools_slot_switch_failed": "Failed to switch active slot to {slot} via EDL: {error}",
   "flash_confirm_erase_frp": "Erase FRP",
   "flash_confirm_slot": "Target slot",

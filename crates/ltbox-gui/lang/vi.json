@@ -1386,6 +1386,7 @@
   "err_adbtools_scrcpy_launch_failed": "scrcpy gặp lỗi: {error}",
   "err_adbtools_scrcpy_not_found": "Chưa có scrcpy. Hãy bấm Tải scrcpy hoặc Chọn file trước.",
   "err_adbtools_slot_needs_device": "Cần kết nối thiết bị ở chế độ ADB, Fastboot hoặc EDL để đổi slot.",
+  "err_adbtools_device_unauthorized": "Thiết bị {serial} chưa được cấp quyền. Hãy cho phép gỡ lỗi USB trên thiết bị rồi thử lại.",
   "err_adbtools_slot_switch_failed": "Đổi slot hoạt động sang {slot} qua EDL thất bại: {error}",
   "flash_confirm_erase_frp": "Xóa FRP",
   "flash_confirm_slot": "Slot đích",

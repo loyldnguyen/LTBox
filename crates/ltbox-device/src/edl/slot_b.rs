@@ -194,6 +194,28 @@ fn detect_active_slot_in_gpt_entries(
     Ok(fallback)
 }
 
+/// The active slot all LUNs agree on, or `None` when none reports one.
+/// LUNs that disagree mean the device is already in a mixed state; refuse to
+/// guess which type GUIDs to swap.
+fn consistent_active_slot(detected: &[(u8, Option<FlashSlot>)]) -> Result<Option<FlashSlot>> {
+    let mut agreed: Option<(u8, FlashSlot)> = None;
+    for &(lun, slot) in detected {
+        let Some(slot) = slot else { continue };
+        match agreed {
+            None => agreed = Some((lun, slot)),
+            Some((first_lun, first)) if first != slot => {
+                return Err(EdlError::Session(format!(
+                    "GPT active slot differs between LUN {first_lun} ({}) and LUN {lun} ({}); refusing to switch",
+                    first.suffix(),
+                    slot.suffix()
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(agreed.map(|(_, slot)| slot))
+}
+
 /// Update primary/backup GPT headers and partition entries so `target` (`_a`
 /// or `_b`) is active (type GUIDs swapped when switching away from the other
 /// slot, `boot` / active slot bits promoted to active+priority=3+retries=7,
@@ -459,6 +481,7 @@ pub(super) fn populate_super_slot_b_metadata(buf: &mut [u8]) -> Result<bool> {
     Ok(true)
 }
 
+#[derive(Clone)]
 struct LunGpt {
     lun: u8,
     primary_header: Vec<u8>,
@@ -498,6 +521,29 @@ impl EdlSession {
         .map_err(|e| EdlError::Session(format!("Write {label} on LUN {lun} failed: {e}")))
     }
 
+    /// Write one LUN's primary and backup GPT (header + entries).
+    fn write_lun_gpt(&mut self, item: &LunGpt) -> Result<()> {
+        self.write_raw_sectors("PrimaryGPTHeader", item.lun, 1, &item.primary_header)?;
+        self.write_raw_sectors(
+            "PrimaryGPTEntries",
+            item.lun,
+            item.primary_entry_lba,
+            &item.entries,
+        )?;
+        self.write_raw_sectors(
+            "BackupGPTEntries",
+            item.lun,
+            item.backup_entry_lba,
+            &item.entries,
+        )?;
+        self.write_raw_sectors(
+            "BackupGPTHeader",
+            item.lun,
+            item.backup_lba,
+            &item.backup_header,
+        )
+    }
+
     /// Update primary and backup GPT headers/entries on `luns` so `target`
     /// (`_a` or `_b`) is marked active and bootable.
     pub(super) fn activate_gpt_slot_for_luns(
@@ -512,17 +558,20 @@ impl EdlSession {
         let unique_luns: BTreeSet<u8> = luns.iter().copied().collect();
         let mut scanned = Vec::new();
         for lun in unique_luns {
+            // Every LUN is read before anything is written. A LUN that cannot
+            // be read aborts the whole switch: skipping it would leave that LUN
+            // on the old slot while the others move, a mixed-slot device.
             let mut primary_cursor = Cursor::new(Vec::<u8>::new());
-            if qdl::firehose_read_storage(&mut self.dev, &mut primary_cursor, 1, 0, lun, 1).is_err()
-            {
-                continue;
-            }
+            qdl::firehose_read_storage(&mut self.dev, &mut primary_cursor, 1, 0, lun, 1).map_err(
+                |e| EdlError::Session(format!("Read primary GPT header LUN {lun} failed: {e}")),
+            )?;
             let mut primary_header = primary_cursor.into_inner();
             if primary_header.len() < sector_size {
                 primary_header.resize(sector_size, 0);
             }
             if primary_header.len() < GPT_MIN_HEADER_SIZE || &primary_header[0..8] != GPT_SIGNATURE
             {
+                // No GPT on this LUN: nothing to switch here.
                 continue;
             }
 
@@ -580,56 +629,59 @@ impl EdlSession {
             });
         }
 
-        let mut detected_active = None;
-        for item in &scanned {
-            let detected = detect_active_slot_in_gpt_entries(
-                &item.entries,
-                item.num_entries,
-                item.entry_size,
-            )?;
-            if let Some(slot) = detected {
-                detected_active = Some(slot);
-                break;
-            }
-        }
+        let detected: Vec<(u8, Option<FlashSlot>)> = scanned
+            .iter()
+            .map(|item| {
+                detect_active_slot_in_gpt_entries(&item.entries, item.num_entries, item.entry_size)
+                    .map(|slot| (item.lun, slot))
+            })
+            .collect::<Result<_>>()?;
+        let detected_active = consistent_active_slot(&detected)?;
         let swap_type_guids = match detected_active {
             Some(current) => current != target,
             None => target == FlashSlot::B,
         };
 
-        let mut updated = 0usize;
-        for mut item in scanned {
-            if !activate_slot_in_gpt_tables(
-                &mut item.primary_header,
-                &mut item.backup_header,
-                &mut item.entries,
-                item.num_entries,
-                item.entry_size,
+        // Patch every table in memory first, so a malformed LUN fails before any write.
+        let mut pending = Vec::new();
+        for item in scanned {
+            let original = item.clone();
+            let mut patched = item;
+            if activate_slot_in_gpt_tables(
+                &mut patched.primary_header,
+                &mut patched.backup_header,
+                &mut patched.entries,
+                patched.num_entries,
+                patched.entry_size,
                 target,
                 swap_type_guids,
             )? {
-                continue;
+                pending.push((original, patched));
             }
+        }
 
-            self.write_raw_sectors("PrimaryGPTHeader", item.lun, 1, &item.primary_header)?;
-            self.write_raw_sectors(
-                "PrimaryGPTEntries",
-                item.lun,
-                item.primary_entry_lba,
-                &item.entries,
-            )?;
-            self.write_raw_sectors(
-                "BackupGPTEntries",
-                item.lun,
-                item.backup_entry_lba,
-                &item.entries,
-            )?;
-            self.write_raw_sectors(
-                "BackupGPTHeader",
-                item.lun,
-                item.backup_lba,
-                &item.backup_header,
-            )?;
+        let mut written: Vec<&LunGpt> = Vec::new();
+        let mut updated = 0usize;
+        for (original, item) in &pending {
+            if let Err(err) = self.write_lun_gpt(item) {
+                // Put back the LUNs already switched (and this one, which may be
+                // half written) so the device stays on a single slot.
+                written.push(original);
+                let restore_failed = written
+                    .iter()
+                    .filter(|prev| self.write_lun_gpt(prev).is_err())
+                    .map(|prev| prev.lun.to_string())
+                    .collect::<Vec<_>>();
+                return Err(if restore_failed.is_empty() {
+                    err
+                } else {
+                    EdlError::Session(format!(
+                        "{err}; restoring the original GPT also failed on LUN {}",
+                        restore_failed.join(", ")
+                    ))
+                });
+            }
+            written.push(original);
             updated += 1;
             match target {
                 FlashSlot::A => {
@@ -744,6 +796,22 @@ mod tests {
     fn write_cstr(dst: &mut [u8], s: &[u8]) {
         dst.fill(0);
         dst[..s.len()].copy_from_slice(s);
+    }
+
+    #[test]
+    fn consistent_active_slot_rejects_mixed_luns() {
+        assert_eq!(
+            consistent_active_slot(&[(0, None), (4, None)]).unwrap(),
+            None
+        );
+        assert_eq!(
+            consistent_active_slot(&[(0, None), (1, Some(FlashSlot::B)), (4, Some(FlashSlot::B))])
+                .unwrap(),
+            Some(FlashSlot::B)
+        );
+        assert!(
+            consistent_active_slot(&[(0, Some(FlashSlot::A)), (4, Some(FlashSlot::B))]).is_err()
+        );
     }
 
     #[test]

@@ -152,6 +152,30 @@ jobs:
           retention-days: 14
 
 
+  cargo-deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2.90.11
+        with:
+          tool: cargo-deny@0.19.8
+
+      - name: Cache cargo-deny advisory DB
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/advisory-dbs
+          key: cargo-deny-advisory-db-${{ runner.os }}-v1
+          restore-keys: |
+            cargo-deny-advisory-db-${{ runner.os }}-
+
+      - name: cargo deny --locked check
+        # Advisories, license policy, banned crates, and dependency sources.
+        run: cargo deny --locked check
+
   build-windows:
     needs: release-version
     name: Build ${{ matrix.name }}
@@ -163,8 +187,6 @@ jobs:
         include:
           - name: win_x86_64
             target: x86_64-pc-windows-msvc
-          - name: win_arm64
-            target: aarch64-pc-windows-msvc
 
     env:
       CI_CACHE_LABEL: Windows cross release dependency cache
@@ -175,7 +197,6 @@ jobs:
         # cargo-xwin uses clang-cl + lld-link as the cross MSVC
         # toolchain. `llvm-rc` (resource compiler) is the
         # `winresource` build.rs counterpart to MSVC's `rc.exe`.
-        # `nasm` keeps `ring`'s aarch64 cross-build happy.
         run: |
           sudo apt-get -o Acquire::Retries=5 update
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
@@ -238,41 +259,8 @@ jobs:
           fi
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
-      - name: Install clang shim for ring aarch64 cross
-        # `ring`'s build.rs hardcodes the compiler to bare `clang`
-        # for `aarch64-pc-windows-msvc` and ignores `CC_<target>`
-        # overrides — so xwin's MSVC-style `/imsvc <path>` flags
-        # blow up with `clang: error: no such file or directory:
-        # '/imsvc'` because gnu-driver clang doesn't speak MSVC
-        # syntax. PATH-shim a `clang` wrapper that detects the
-        # aarch64-pc-windows-msvc target on the command line and
-        # flips into `--driver-mode=cl` (i.e. clang-cl behaviour)
-        # for that one case; every other `clang` invocation falls
-        # through to the real binary unchanged.
-        if: matrix.target == 'aarch64-pc-windows-msvc'
-        run: |
-          shim_dir="${HOME}/.local/bin/ring-clang-shim"
-          mkdir -p "${shim_dir}"
-          real_clang="$(command -v clang)"
-          cat > "${shim_dir}/clang" <<EOF
-          #!/bin/bash
-          if [[ "\$*" == *"--target=aarch64-pc-windows-msvc"* ]]; then
-            exec "${real_clang}" --driver-mode=cl "\$@"
-          else
-            exec "${real_clang}" "\$@"
-          fi
-          EOF
-          chmod +x "${shim_dir}/clang"
-          echo "${shim_dir}" >> "${GITHUB_PATH}"
-
       - name: cargo xwin build --release
         # cargo-xwin wires up the cross sysroot + lld-link + llvm-rc.
-        # CC_/CXX_/AR_ env overrides cover deps that respect cc-rs's
-        # standard env-var lookup; ring needs the PATH shim above.
-        env:
-          CC_aarch64_pc_windows_msvc: clang-cl
-          CXX_aarch64_pc_windows_msvc: clang-cl
-          AR_aarch64_pc_windows_msvc: llvm-lib
         run: python3 .github/scripts/cache_metrics.py run release-build cargo xwin build --release --locked --target ${{ matrix.target }} -p ltbox-gui
 
       - name: Cache custom scrcpy deps (win64)
@@ -353,9 +341,6 @@ jobs:
           - arch: x86_64
             target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
-          - arch: arm64
-            target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
 
     env:
       CI_CACHE_LABEL: Linux release dependency cache
@@ -437,25 +422,10 @@ jobs:
             libegl1-mesa-dev libdbus-1-dev libibus-1.0-dev libthai-dev
             libpipewire-0.3-dev libdecor-0-dev liburing-dev
           )
+          pkgs+=(nasm)
           scrcpy_arch="x86_64"
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            scrcpy_arch="aarch64"
-          else
-            pkgs+=(nasm)
-          fi
           sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "${pkgs[@]}"
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            # Google platform-tools has no Linux arm64 adb binary; bypass adb_linux.sh
-            # with a temporary placeholder so arm64 uses system adb on PATH.
-            mkdir -p vendor/scrcpy/app/deps/work/install/adb-linux
-            touch vendor/scrcpy/app/deps/work/install/adb-linux/adb
-            chmod +x vendor/scrcpy/app/deps/work/install/adb-linux/adb
-          fi
           VERSION=v5.1 vendor/scrcpy/release/build_linux.sh "${scrcpy_arch}"
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            rm -rf vendor/scrcpy/app/deps/work/install/adb-linux
-            rm -f "vendor/scrcpy/release/work/build-linux-${scrcpy_arch}/dist/adb"
-          fi
           file "vendor/scrcpy/release/work/build-linux-${scrcpy_arch}/dist/scrcpy"
           mkdir -p vendor/scrcpy/app/deps/work/install
           if [[ ! -f vendor/scrcpy/app/deps/work/install/scrcpy-server ]]; then
@@ -483,9 +453,6 @@ jobs:
           mkdir -p "${stage_dir}"
           cp "target/${{ matrix.target }}/release/ltbox" "${stage_dir}/"
           scrcpy_arch="x86_64"
-          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
-            scrcpy_arch="aarch64"
-          fi
           mkdir -p "${stage_dir}/scrcpy"
           cp -r "vendor/scrcpy/release/work/build-linux-${scrcpy_arch}/dist/." "${stage_dir}/scrcpy/"
           [[ -f README.md ]] && cp README.md "${stage_dir}/"
@@ -835,9 +802,8 @@ jobs:
     # Cross-built .exes can't execute on the Linux build runners
     # (Wine + iced GUI is not a serious testing strategy), so the
     # unit + integration test gate runs on a real Windows host
-    # against the host architecture only. arm64 lands in the build
-    # matrix above for compile-time validation; runtime coverage is
-    # the x86_64 host's job.
+    # against the host architecture only (x86_64, the only Windows
+    # build this fork ships).
     name: Test (host x86_64)
     runs-on: windows-2025-vs2026
     timeout-minutes: 30
@@ -980,7 +946,7 @@ jobs:
 
   release:
     name: Draft GitHub Release
-    needs: [release-version, fmt-clippy, build-windows, build-linux, build-macos, test, test-linux, test-macos]
+    needs: [release-version, fmt-clippy, cargo-deny, build-windows, build-linux, build-macos, test, test-linux, test-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1008,11 +974,7 @@ jobs:
           files: |
             artifacts/**/LTBox-win_x86_64-*.zip
             artifacts/**/LTBox-win_x86_64-*.zip.sha256
-            artifacts/**/LTBox-win_arm64-*.zip
-            artifacts/**/LTBox-win_arm64-*.zip.sha256
             artifacts/**/LTBox-linux_x86_64-*.tar.gz
             artifacts/**/LTBox-linux_x86_64-*.tar.gz.sha256
-            artifacts/**/LTBox-linux_arm64-*.tar.gz
-            artifacts/**/LTBox-linux_arm64-*.tar.gz.sha256
             artifacts/**/LTBox-macos_universal-*.tar.gz
             artifacts/**/LTBox-macos_universal-*.tar.gz.sha256

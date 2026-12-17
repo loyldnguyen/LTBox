@@ -80,6 +80,8 @@ enum PayloadKind {
 }
 
 /// Map compile-time target facts to the one release asset LTBox publishes.
+/// This fork ships no Windows/Linux arm64 builds, so those targets get `None`
+/// (self-update unavailable) instead of a download that cannot exist.
 fn release_asset_for_target(tag: &str, os: &str, arch: &str) -> Option<ReleaseAsset> {
     let (name, archive_kind, payload_kind) = match (os, arch) {
         ("windows", "x86_64") => (
@@ -87,18 +89,8 @@ fn release_asset_for_target(tag: &str, os: &str, arch: &str) -> Option<ReleaseAs
             ArchiveKind::Zip,
             PayloadKind::File("ltbox.exe"),
         ),
-        ("windows", "aarch64") => (
-            format!("LTBox-win_arm64-{tag}.zip"),
-            ArchiveKind::Zip,
-            PayloadKind::File("ltbox.exe"),
-        ),
         ("linux", "x86_64") => (
             format!("LTBox-linux_x86_64-{tag}.tar.gz"),
-            ArchiveKind::TarGz,
-            PayloadKind::File("ltbox"),
-        ),
-        ("linux", "aarch64") => (
-            format!("LTBox-linux_arm64-{tag}.tar.gz"),
             ArchiveKind::TarGz,
             PayloadKind::File("ltbox"),
         ),
@@ -868,9 +860,7 @@ mod tests {
 
         for (os, arch) in [
             ("windows", "x86_64"),
-            ("windows", "aarch64"),
             ("linux", "x86_64"),
-            ("linux", "aarch64"),
             ("macos", "x86_64"),
             ("macos", "aarch64"),
         ] {
@@ -920,9 +910,7 @@ mod tests {
     fn asset_selection_covers_every_published_target() {
         for (os, arch, expected) in [
             ("windows", "x86_64", "LTBox-win_x86_64-v3.2.8.zip"),
-            ("windows", "aarch64", "LTBox-win_arm64-v3.2.8.zip"),
             ("linux", "x86_64", "LTBox-linux_x86_64-v3.2.8.tar.gz"),
-            ("linux", "aarch64", "LTBox-linux_arm64-v3.2.8.tar.gz"),
             ("macos", "x86_64", "LTBox-macos_universal-v3.2.8.tar.gz"),
             ("macos", "aarch64", "LTBox-macos_universal-v3.2.8.tar.gz"),
         ] {
@@ -931,6 +919,8 @@ mod tests {
             assert_eq!(asset.checksum_name, format!("{expected}.sha256"));
         }
         assert!(release_asset_for_target("v3.2.8", "linux", "x86").is_none());
+        assert!(release_asset_for_target("v3.2.8", "windows", "aarch64").is_none());
+        assert!(release_asset_for_target("v3.2.8", "linux", "aarch64").is_none());
         assert!(release_asset_for_target("v3.2.8", "freebsd", "x86_64").is_none());
     }
 
