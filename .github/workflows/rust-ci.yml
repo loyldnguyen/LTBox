@@ -549,9 +549,6 @@ jobs:
           command -v cmake >/dev/null 2>&1 || missing_brew+=(cmake)
           command -v pkg-config >/dev/null 2>&1 || missing_brew+=(pkg-config)
           command -v nasm >/dev/null 2>&1 || missing_brew+=(nasm)
-          command -v autoconf >/dev/null 2>&1 || missing_brew+=(autoconf)
-          command -v automake >/dev/null 2>&1 || missing_brew+=(automake)
-          command -v glibtoolize >/dev/null 2>&1 || missing_brew+=(libtool)
           if (( ${#missing_brew[@]} > 0 )); then
             brew install "${missing_brew[@]}"
           fi

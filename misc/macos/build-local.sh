@@ -30,12 +30,12 @@ export MACOSX_DEPLOYMENT_TARGET=11.0
 [ "$(uname -m)" = arm64 ] || { echo "This script expects an Apple Silicon Mac." >&2; exit 1; }
 
 missing=()
-for tool in cargo rustup meson ninja cmake nasm pkg-config autoconf automake glibtoolize curl lipo; do
+for tool in cargo rustup meson ninja cmake nasm pkg-config curl lipo; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
 done
 if [ "${#missing[@]}" -gt 0 ]; then
     echo "Missing tools: ${missing[*]}" >&2
-    echo "Install with: brew install meson ninja cmake nasm pkg-config autoconf automake libtool" >&2
+    echo "Install with: brew install meson ninja cmake nasm pkg-config" >&2
     exit 1
 fi
 
