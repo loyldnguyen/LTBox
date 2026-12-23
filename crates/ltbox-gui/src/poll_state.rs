@@ -1,6 +1,7 @@
 //! Async device-poll results, popup UI state and their parsing helpers.
 
 use crate::*;
+use ltbox_device::controller::Slot;
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DevicePollResult {
@@ -8,6 +9,8 @@ pub(crate) struct DevicePollResult {
     /// Fastboot endpoint answered `is-userspace: yes` (fastbootd, not the
     /// bootloader). Display only; no behaviour branches on it.
     pub(crate) fastboot_userspace: bool,
+    /// A full getvar probe was attempted, even if it returned no variables.
+    pub(crate) fastboot_vars_probed: bool,
     pub(crate) model: String,
     /// Trimmed `ro.build.version.release`. ADB polls only; fastboot and EDL
     /// expose no Android properties.
@@ -212,7 +215,7 @@ pub(crate) fn current_unix_timestamp() -> Option<u64> {
 /// unknown.
 ///
 /// `is_rollback_protected_model` treats every model except the unprotected
-/// ones (TB322FC, TB324ZC) as protected, so an empty model would read "Yes"
+/// TB322FC as protected, so an empty model would read "Yes"
 /// instead of the em dash other fields show.
 pub(crate) fn arb_from_model(model: &str) -> &'static str {
     if model.trim().is_empty() {
@@ -224,17 +227,25 @@ pub(crate) fn arb_from_model(model: &str) -> &'static str {
     }
 }
 
-/// Normalize an optional fastboot `current-slot` to a partition suffix
-/// (`_a`/`_b`), defaulting to `_a` when unknown (e.g. EDL-start with no
-/// fastboot probe).
+/// Partition label a full flash writes for `name` on the slot the user chose.
+/// The slot is a required argument so no overlay can fall back to `_a` while
+/// rawprogram writes `_b`.
+pub(crate) fn flash_target_partition(name: &str, slot: ltbox_device::edl::FlashSlot) -> String {
+    format!("{name}{}", slot.suffix())
+}
+
+/// Unknown input falls back to slot A. That is a default, never evidence of
+/// the active slot, and it is kept apart from the flash target slot.
 pub(crate) fn active_slot_suffix(slot: Option<&str>) -> &'static str {
     match slot {
-        Some(s) if s.eq_ignore_ascii_case("_b") || s.eq_ignore_ascii_case("b") => "_b",
-        _ => "_a",
+        Some(s) if s.eq_ignore_ascii_case("_b") || s.eq_ignore_ascii_case("b") => Slot::B.suffix(),
+        _ => Slot::A.suffix(),
     }
 }
 
-/// Route device into EDL (Qualcomm 9008). Shared by Root/Unroot/Flash.
+/// Route device into EDL (Qualcomm 9008). Used by Flash and system-update Rescue.
+/// Root, Unroot and KonaBess use the slot-aware transition, which checks the
+/// Fastboot slot on the ADB hop or, when that hop is skipped, in EDL.
 ///
 /// Already-EDL: no-op. Fastboot live: continue system boot, wait for ADB,
 /// then `adb reboot edl`. ADB live: `adb reboot edl`. If ADB is not

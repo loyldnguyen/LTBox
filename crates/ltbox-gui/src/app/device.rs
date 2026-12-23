@@ -123,7 +123,7 @@ impl App {
     ///
     /// Floors are only populated by a bootloader-mode poll, so their presence
     /// is the "in bootloader" test. The model check keeps rollback-unprotected
-    /// models (TB322FC, TB324ZC) from offering a breakdown behind a cell that
+    /// models (TB322FC) from offering a breakdown behind a cell that
     /// reads "No".
     #[cfg(test)]
     pub(crate) fn rollback_detail_available(&self) -> bool {
@@ -557,7 +557,7 @@ mod start_reason_tests {
         app.device.model = model.to_string();
         app.flash.firmware_folder = Some("/tmp/fw".to_string());
         app.flash.firmware_identity = Some(FirmwareIdentity {
-            efisp_load: ltbox_patch::efisp_load::EfispLoad::Undetermined,
+            efisp_load: ltbox_patch::abl::EfispLoad::Undetermined,
             key_class: ltbox_patch::key_map::KeyClass::Testkey,
             fingerprint: Some("Lenovo/TB520FU/TB520FU:17/CP2A/test:user/test-keys".to_string()),
             model_token: Some("TB520FU".to_string()),

@@ -2,15 +2,53 @@
 //! sub-message enums it wraps, dispatched by `App::update`.
 
 use crate::{
-    AdvAction, ConfirmField, DataMode, DevicePollResult, DeviceRegion, DumpPartsScanResult, Family,
-    FirmwareIdentity, FlashPartsScanResult, FlashTarget, GpuCellKey, Language,
-    ManualRollbackEditor, NightlySource, PartsSortColumn, PickerTarget, Provider, RebootTarget,
-    RescueRegion, RollbackSetting, RootMode, SkrootFlavor, SysUpdateAction, ThemeChoice, ThemeSeed,
-    UnrootType, VerChoice, View,
+    AblAnalysisReport, AdvAction, ConfirmField, ConnectionStatus, DataMode, DevicePollResult,
+    DeviceRegion, DumpPartsScanResult, Family, FirmwareIdentity, FlashPartsScanResult, FlashRowKey,
+    FlashTarget, GpuCellKey, Language, ManualRollbackEditor, NightlySource, PartsSortColumn,
+    PickerTarget, Provider, RebootTarget, RescueRegion, RollbackSetting, RootMode, SkrootFlavor,
+    SysUpdateAction, ThemeChoice, ThemeSeed, UnrootType, VerChoice, View,
 };
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct DeviceIdentity {
+    pub(crate) connection: ConnectionStatus,
+    pub(crate) serial: String,
+}
+
+impl crate::DeviceSnapshot {
+    pub(crate) fn identity(&self) -> DeviceIdentity {
+        DeviceIdentity {
+            connection: self.connection,
+            serial: self.serial.clone(),
+        }
+    }
+}
+
+impl DeviceIdentity {
+    /// Whether a poll still shows the device this identity was taken from.
+    /// The connection must match. The serial is not compared in EDL, which
+    /// reports none reliably, or when this identity was stored without one.
+    pub(crate) fn matches_poll(&self, result: &DevicePollResult) -> bool {
+        self.connection == result.status
+            && (result.status == ConnectionStatus::Edl
+                || self.serial.is_empty()
+                || self.serial == result.serial)
+    }
+}
+
+/// Device a non-modal picker was opened for. A reply that arrives after the
+/// connection or serial changed is stale and must not act on the new device.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PickerOrigin {
+    pub(crate) device: DeviceIdentity,
+    /// `App::picker_epoch` when the picker opened; any wizard reopen, rescan or
+    /// device context change since then makes the reply stale.
+    pub(crate) epoch: u64,
+}
 
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
+    PickerReply(PickerOrigin, Box<Message>),
     DeviceLookupEvent(crate::device_queries::LookupToken, Box<Message>),
     /// A result owned by one foreground operation; late results are discarded.
     OperationEvent(crate::operation_execution::OperationId, Box<Message>),
@@ -258,7 +296,7 @@ pub(crate) enum FlashMsg {
     FlashBootloaderAnalysed(
         String,
         ltbox_patch::key_map::KeyClass,
-        ltbox_patch::efisp_load::EfispLoad,
+        ltbox_patch::abl::EfispLoad,
     ),
     FlashClearBootloader,
     /// Confirm-step "hidden dropdown": open the option editor for a row.
@@ -374,6 +412,11 @@ pub(crate) enum AdvMsg {
     AdvWizBrowseManyDone(Option<Vec<String>>),
     AdvImageInfoExecStart,
     AdvImageInfoExecDone(Result<String, String>),
+    AdvAblAnalysisExecStart,
+    AdvAblAnalysisExecDone(Result<AblAnalysisReport, String>),
+    AdvAblExportCsv,
+    AdvAblCsvPath(Option<std::path::PathBuf>),
+    AdvAblCsvSaved(std::path::PathBuf, Result<(), String>),
     /// DetectArb: starts the fastboot+EDL anti-rollback probe on the heavy pool, from
     /// Next on the source step.
     AdvDetectArbExecStart,
@@ -417,11 +460,11 @@ pub(crate) enum KonaBessMsg {
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum FlashPartsMsg {
     FlashPartsSelectLoader,
-    FlashPartsLoaderChosen(Option<String>),
-    FlashPartsToggleRow(usize),
-    FlashPartsPickRowFile(usize),
-    FlashPartsRowFileChosen(usize, Option<String>),
-    FlashPartsClearRowFile(usize),
+    FlashPartsLoaderChosen(PickerOrigin, Option<String>),
+    FlashPartsToggleRow(FlashRowKey),
+    FlashPartsPickRowFile(FlashRowKey),
+    FlashPartsRowFileChosen(PickerOrigin, FlashRowKey, Option<String>),
+    FlashPartsClearRowFile(FlashRowKey),
     FlashPartsNext,
     FlashPartsBack,
     FlashPartsClose,
@@ -434,13 +477,15 @@ pub(crate) enum FlashPartsMsg {
     FlashPartsSearchInput(String),
     /// Select-step "Selected only" view filter; changes no row state.
     FlashPartsSelectedOnlyToggled(bool),
+    /// Confirm-step acknowledgement that the erase rows cannot be recovered.
+    FlashPartsEraseAckToggled(bool),
 }
 
 #[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum DumpPartsMsg {
     DumpPartsSelectLoader,
-    DumpPartsLoaderChosen(Option<String>),
+    DumpPartsLoaderChosen(PickerOrigin, Option<String>),
     DumpPartsToggleRow(usize),
     DumpPartsNext,
     DumpPartsBack,
@@ -448,7 +493,7 @@ pub(crate) enum DumpPartsMsg {
     DumpPartsScanStart,
     DumpPartsScanDone(DumpPartsScanResult),
     DumpPartsSelectFolder,
-    DumpPartsFolderChosen(Option<String>),
+    DumpPartsFolderChosen(PickerOrigin, Option<String>),
     /// Header click in the Select-step table.
     DumpPartsSortBy(PartsSortColumn),
     /// Header checkbox: select every visible row when any is unselected,
@@ -462,23 +507,23 @@ pub(crate) enum DumpPartsMsg {
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum DumpPhysMsg {
     DumpPhysSelectLoader,
-    DumpPhysLoaderChosen(Option<String>),
+    DumpPhysLoaderChosen(PickerOrigin, Option<String>),
     DumpPhysToggleRow(usize),
     DumpPhysNext,
     DumpPhysBack,
     DumpPhysClose,
     DumpPhysSelectFolder,
-    DumpPhysFolderChosen(Option<String>),
+    DumpPhysFolderChosen(PickerOrigin, Option<String>),
 }
 
 #[derive(Debug, Clone)]
 #[allow(clippy::enum_variant_names)]
 pub(crate) enum FlashPhysMsg {
     FlashPhysSelectLoader,
-    FlashPhysLoaderChosen(Option<String>),
+    FlashPhysLoaderChosen(PickerOrigin, Option<String>),
     FlashPhysToggleRow(usize),
     FlashPhysPickRowFile(usize),
-    FlashPhysRowFileChosen(usize, Option<String>),
+    FlashPhysRowFileChosen(PickerOrigin, usize, Option<String>),
     FlashPhysNext,
     FlashPhysBack,
     FlashPhysClose,
@@ -515,7 +560,7 @@ pub(crate) enum RebootMsg {
     RebootConfirm,
     RebootDismiss,
     RebootTo(RebootTarget),
-    RebootEdlWithLoader(RebootTarget, Option<String>),
+    RebootEdlWithLoader(RebootTarget, PickerOrigin, Option<String>),
     RebootDone,
 }
 
@@ -548,7 +593,7 @@ pub(crate) enum SettingsMsg {
     /// remembered and reused on its next loader step.
     SetRememberEdlLoader(bool),
     SetSkipModelCheck(bool),
-    /// Grant or withdraw consent to the `gh-proxy.com` relay used when
+    /// Grant or withdraw consent to the GitHub relays (`gh-proxy.com`, `gh-proxy.org`) used when
     /// GitHub is unreachable.
     SetGithubRelay(bool),
     /// Create and open the persistent device-backup directory.

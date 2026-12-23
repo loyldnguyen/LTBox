@@ -20,9 +20,9 @@ impl App {
             return Task::none();
         }
         match msg {
-            KonaBessMsg::KonaBessSelectLoader => {
-                self.pick_loader(|path| Message::KonaBess(KonaBessMsg::KonaBessLoaderChosen(path)))
-            }
+            KonaBessMsg::KonaBessSelectLoader => self
+                .pick_loader(|path| Message::KonaBess(KonaBessMsg::KonaBessLoaderChosen(path)))
+                .map(self.picker_reply()),
             KonaBessMsg::KonaBessLoaderChosen(path) => {
                 self.apply_loader_pick(path, |app, loader, err| {
                     // KonaBess additionally refuses a loader whose kind does not
@@ -48,7 +48,8 @@ impl App {
                 ),
                 &self.recent_paths,
                 |path| Message::KonaBess(KonaBessMsg::KonaBessImportChosen(path)),
-            ),
+            )
+            .map(self.picker_reply()),
             KonaBessMsg::KonaBessImportChosen(path) => {
                 if let Some(path) = path {
                     if std::path::Path::new(&path).is_file() {
@@ -218,6 +219,7 @@ impl App {
             }
             KonaBessMsg::KonaBessBack => {
                 if self.konabess.step == KonaBessStep::Loader {
+                    self.bump_picker_epoch();
                     self.konabess.reset();
                 } else if self.konabess.step == KonaBessStep::Table
                     && self.konabess.prepared.is_some()
@@ -244,6 +246,14 @@ impl App {
                 self.konabess
                     .apply_inspection_result(result.candidates, probable_dtb_index);
                 self.konabess.step = KonaBessStep::Table;
+                // The inspection left the device in EDL. Record it so the
+                // session counts as in progress (navigation keeps it) until
+                // Apply or Cancel returns the device. No USB was enumerated,
+                // so the tablet choice is left alone.
+                self.apply_observed_connection(DevicePollResult {
+                    status: ConnectionStatus::Edl,
+                    ..DevicePollResult::default()
+                });
                 Task::none()
             }
             KonaBessMsg::KonaBessInspectionFailed(error) => {
@@ -282,7 +292,8 @@ impl App {
         }
     }
 
-    fn cancel_konabess_inspection(&mut self) -> Task<Message> {
+    pub(super) fn cancel_konabess_inspection(&mut self) -> Task<Message> {
+        self.bump_picker_epoch();
         let Some(loader) = self.konabess.loader_path.clone() else {
             self.konabess.cleanup_prepared();
             self.konabess.step = KonaBessStep::Loader;
@@ -350,6 +361,7 @@ mod tests {
             index,
             model: Some("test".into()),
             chip: Some(chip.into()),
+            msm_id: Vec::new(),
             gpu_shape: None,
             table: Some(table(frequency)),
         }
@@ -760,5 +772,70 @@ mod tests {
         assert!(app.konabess.stock_table.is_none());
         assert!(app.konabess.edited_table.is_none());
         assert!(!work_dir.exists());
+    }
+
+    fn app_with_prepared_table(root: &std::path::Path, step: KonaBessStep) -> App {
+        let mut app = app_ready_for_inspection_result();
+        app.konabess.prepared = Some(prepared(root, None));
+        app.konabess.step = step;
+        app.current_view = View::KonaBess;
+        app
+    }
+
+    fn assert_cancel_worker_started(app: &App) {
+        // The cancel worker owns the cleanup: the operation is reserved and the
+        // workspace survives until `KonaBessCancelDone`.
+        assert!(app.operation.is_running());
+        assert_eq!(app.operation.view(), Some(View::KonaBess));
+        assert!(app.konabess.prepared.is_some());
+    }
+
+    #[test]
+    fn start_over_from_prepared_konabess_runs_the_cancel_worker() {
+        for step in [KonaBessStep::Table, KonaBessStep::Confirm] {
+            let root = tempfile::tempdir().unwrap();
+            let mut app = app_with_prepared_table(root.path(), step);
+            assert_eq!(app.update(Message::StartOver).units(), 1);
+            assert_cancel_worker_started(&app);
+            drop(app.update(Message::KonaBess(KonaBessMsg::KonaBessCancelDone)));
+            assert!(!app.operation.is_running());
+            assert!(app.konabess.prepared.is_none());
+            assert_eq!(app.konabess.step, KonaBessStep::Loader);
+        }
+    }
+
+    #[test]
+    fn inspection_records_edl_so_navigation_keeps_the_session() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app_ready_for_inspection_result();
+        app.current_view = View::KonaBess;
+        drop(
+            app.update(Message::KonaBess(KonaBessMsg::KonaBessInspectionReady(
+                crate::KonaBessInspectionResult {
+                    prepared: prepared(root.path(), None),
+                    candidates: Vec::new(),
+                },
+            ))),
+        );
+        assert_eq!(app.device.connection, ConnectionStatus::Edl);
+        assert!(app.konabess_in_progress());
+        // Leaving and coming back keeps the prepared table; no cancel runs.
+        drop(app.update(Message::Navigate(View::Root)));
+        drop(app.update(Message::Navigate(View::KonaBess)));
+        assert!(!app.operation.is_running());
+        assert!(app.konabess.prepared.is_some());
+        assert_eq!(app.konabess.step, KonaBessStep::Table);
+    }
+
+    #[test]
+    fn device_swap_drops_the_prepared_workspace_without_the_cancel_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app_with_prepared_table(root.path(), KonaBessStep::Table);
+        let work_dir = app.konabess.prepared.as_ref().unwrap().work_dir.clone();
+        app.forget_previous_device_state();
+        assert!(!app.operation.is_running());
+        assert!(app.konabess.prepared.is_none());
+        assert!(!work_dir.exists());
+        assert_eq!(app.konabess.step, KonaBessStep::Loader);
     }
 }

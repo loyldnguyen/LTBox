@@ -774,11 +774,20 @@ impl App {
         // it started would be stale, so only the model stays.
         let mut connection = row![].spacing(6).align_y(iced::Alignment::Center);
         if !self.operation.is_running() {
-            connection = connection.push(
-                text(format!("●  {status_label}"))
-                    .size(12)
-                    .color(status_color),
-            );
+            let dot = container(Space::new())
+                .width(Length::Fixed(8.0))
+                .height(Length::Fixed(8.0))
+                .style(move |_t: &Theme| container::Style {
+                    background: Some(status_color.into()),
+                    border: iced::Border {
+                        radius: theme::shape::FULL.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            connection = connection
+                .push(dot)
+                .push(text(status_label).size(12).color(status_color));
             if !model_text.is_empty() {
                 connection = connection.push(text("-").size(12).style(muted_style));
             }
@@ -1358,7 +1367,22 @@ impl App {
         // 200 ms to 5 s band where M3 specifies the loading indicator in
         // place of an indeterminate progress ring. The busy dialog keeps
         // the ring, since a flash is not a short wait.
-        container(material_loading_indicator())
+        let indicator: Element<'_, Message> = if indicators_animate() {
+            material_loading_indicator()
+        } else {
+            // Reduced motion: a still ring alone does not say work is in
+            // progress, so the status label carries that instead.
+            row![
+                material_loading_indicator(),
+                text(self.t("status_working").to_string())
+                    .size(theme::text_size::BODY_SMALL)
+                    .style(muted_style),
+            ]
+            .spacing(12)
+            .align_y(iced::Alignment::Center)
+            .into()
+        };
+        container(indicator)
             .width(Length::Fill)
             .height(48)
             .center_x(Length::Fill)

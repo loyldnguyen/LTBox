@@ -5,7 +5,8 @@ use crate::backup::{create_backup_dir, write_backup_manifest};
 use crate::{
     ConnectionStatus, Family, LiveLabels, PhaseReporter, Provider, RootMode, VerChoice,
     fingerprint_token_match, install_root_manager_apk, open_edl_session, prepare_canoe_efisp,
-    stage_manager_apk_for_manual_install, transition_to_edl, wait_and_install_root_manager_apk,
+    stage_manager_apk_for_manual_install, transition_to_edl_for_slot,
+    wait_and_install_root_manager_apk,
 };
 use ltbox_core::{i18n::tr, live, live_tr, tr_args};
 
@@ -14,6 +15,9 @@ use ltbox_core::{i18n::tr, live, live_tr, tr_args};
 #[derive(Clone)]
 pub(crate) struct RootWorkerResult {
     pub(crate) skroot_root_key: Option<String>,
+    /// The run logged `log_root_manager_app_flash_warning`; the result screen
+    /// repeats it as a banner.
+    pub(crate) manager_flash_warning: bool,
 }
 
 impl std::fmt::Debug for RootWorkerResult {
@@ -23,6 +27,7 @@ impl std::fmt::Debug for RootWorkerResult {
                 "skroot_root_key",
                 &self.skroot_root_key.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("manager_flash_warning", &self.manager_flash_warning)
             .finish()
     }
 }
@@ -39,6 +44,33 @@ fn save_skroot_key(path: &std::path::Path, key: &str) -> std::io::Result<()> {
     let mut file = options.open(path)?;
     file.write_all(key.as_bytes())?;
     file.sync_all()
+}
+
+fn resolve_root_model<'a>(
+    detected: &'a str,
+    fingerprint: Option<&str>,
+    skip: bool,
+) -> Result<&'a str, String> {
+    use ltbox_core::model::{fingerprint_models, known_model};
+    if skip {
+        return Ok(detected);
+    }
+    if let Some(model) =
+        known_model(detected).or_else(|| fingerprint.and_then(|fp| fingerprint_models(fp).next()))
+    {
+        return Ok(model);
+    }
+    match fingerprint {
+        Some(fp) => Err(tr_args!(
+            "live_rescue_model_mismatch_abort",
+            device = detected,
+            fingerprint = fp
+        )),
+        None => Err(tr_args!(
+            "err_root_image_fingerprint_missing",
+            image = "boot.img"
+        )),
+    }
 }
 
 fn fingerprint_matches_detected_model(fingerprint: &str, device_model: &str) -> bool {
@@ -164,8 +196,48 @@ pub(crate) struct RootRequest {
     pub(crate) kpm_paths: Vec<std::path::PathBuf>,
     pub(crate) nightly_run_id: Option<u64>,
     pub(crate) release_tag: Option<String>,
-    /// Magisk-only; empty when no preinit device was resolved.
-    pub(crate) preinit_device: String,
+}
+
+fn magisk_preflight(
+    mounts: &str,
+    state: &str,
+    kind: &str,
+    metadata: &str,
+) -> Option<(&'static str, Option<String>)> {
+    if mounts.is_empty() {
+        return None;
+    }
+    let encryption = ltbox_patch::magisk::derive_encrypt_type(state, kind, metadata);
+    let device = ltbox_patch::magisk::resolve_preinit_device(mounts, encryption);
+    Some((encryption, device))
+}
+
+fn probe_magisk_preinit() -> String {
+    let result = ltbox_device::adb::AdbManager::new_if_connected().and_then(|mut adb| {
+        magisk_preflight(
+            &adb.shell("cat /proc/self/mountinfo").unwrap_or_default(),
+            &adb.shell("getprop ro.crypto.state").unwrap_or_default(),
+            &adb.shell("getprop ro.crypto.type").unwrap_or_default(),
+            &adb.shell("getprop ro.crypto.metadata.enabled")
+                .unwrap_or_default(),
+        )
+    });
+    let Some((encrypt_type, device)) = result else {
+        live_tr!("Magisk", "log_magisk_preinit_adb_unavailable");
+        return String::new();
+    };
+    live_tr!(
+        "Magisk",
+        "log_magisk_crypto_state",
+        encrypt_type = encrypt_type
+    );
+    if let Some(name) = device {
+        live_tr!("Magisk", "log_magisk_preinit_resolved", name = name);
+        name
+    } else {
+        live_tr!("Magisk", "log_magisk_preinit_none");
+        String::new()
+    }
 }
 
 pub(crate) fn root_worker(
@@ -187,7 +259,6 @@ pub(crate) fn root_worker(
         kpm_paths,
         nightly_run_id,
         release_tag,
-        preinit_device,
     } = request;
     if !ltbox_core::model::capabilities(&device_model).root {
         return Err(tr_args!("model_unsupported", model = device_model.as_str()));
@@ -212,9 +283,9 @@ pub(crate) fn root_worker(
         resolve_provider_version(is_gki_route, is_skroot_route, provider, version)?;
 
     use ltbox_patch::root_pipeline::{
-        RootFamily, RootPipelineConfig, RootProvider, RootVersion, build_patched_artifacts,
-        resolve_root_image_target, root_run_rebuilds_vbmeta, stage_root_manager_apk,
-        stage_root_payload,
+        RootFamily, RootImageTarget, RootPipelineConfig, RootProvider, RootVersion,
+        build_patched_artifacts, resolve_root_image_target, root_run_rebuilds_vbmeta,
+        stage_root_manager_apk, stage_root_payload,
     };
 
     let pipe_family = match family {
@@ -242,10 +313,17 @@ pub(crate) fn root_worker(
     };
     let file_path_buf: Option<std::path::PathBuf> =
         file_path.as_ref().map(std::path::PathBuf::from);
-    let root_image_target = resolve_root_image_target(pipe_family, is_gki_route, &device_model);
-    // Whether vbmeta is dumped, patched, and flashed at all. Resolved here,
-    // beside the target, because the model is only known before EDL.
-    let rebuild_vbmeta = root_run_rebuilds_vbmeta(root_image_target, &device_model);
+    let skip_model_check = ltbox_core::model::skip_model_check();
+    let detected = if skip_model_check {
+        Some(device_model.as_str())
+    } else {
+        ltbox_core::model::known_model(&device_model)
+    };
+    // Staging is target-independent. For an unidentified device, boot is
+    // the identity probe: init_boot may not exist on a boot-ramdisk device.
+    let first_image = detected.map_or(RootImageTarget::Boot, |model| {
+        resolve_root_image_target(pipe_family, is_gki_route, model)
+    });
 
     let loader_path = fw_folder.ok_or_else(|| tr("err_root_loader_not_selected"))?;
     let loader = std::path::PathBuf::from(&loader_path);
@@ -288,11 +366,19 @@ pub(crate) fn root_worker(
     // Phase 1/8 — Inspect the device, slot, and kernel. Front-loaded so the user sees progress
     // before the long manager-APK / payload download.
     live!("[Root] {}", phases.marker(1));
+    // After every input check, before the EDL transition takes ADB offline.
+    let preinit_device = if family == Family::Magisk
+        && matches!(conn, ConnectionStatus::Adb | ConnectionStatus::AdbRecovery)
+    {
+        probe_magisk_preinit()
+    } else {
+        String::new()
+    };
     // Slot detection must succeed: root flashes the resolved target + vbmeta_<slot>, and defaulting
     // to `_a` would write the wrong slot on a `_b` device. Poll ADB + Fastboot up to 30 s; on failure
     // the helper's diagnostic names the transport that last failed and what to do.
-    let slot_suffix =
-        ltbox_device::controller::poll_active_slot(std::time::Duration::from_secs(30))
+    let observation =
+        ltbox_device::controller::poll_active_slot_observed(std::time::Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
     // The kernel version probe (KSU LKM) needs an ADB shell and runs only when ADB is usable, so
     // the Fastboot-resolved-slot path doesn't wait 30 s for a shell that won't come.
@@ -329,19 +415,20 @@ pub(crate) fn root_worker(
         return Err(tr("err_ksu_lkm_kernel_version_required"));
     }
 
+    let slot_suffix = observation.slot.suffix();
     let mut manager_cfg = RootPipelineConfig {
         local_ksu,
         family: pipe_family,
         provider: pipe_provider,
         version: pipe_version,
-        root_image_target,
-        rebuild_vbmeta,
+        root_image_target: first_image,
+        rebuild_vbmeta: false,
         vbmeta_owner: None,
         work_dir: work_dir.clone(),
         output_dir: output_dir.clone(),
         loader: loader.clone(),
-        slot_suffix: slot_suffix.clone(),
-        preinit_device: preinit_device.clone(),
+        slot_suffix: slot_suffix.to_owned(),
+        preinit_device,
         kernel_version: kernel_version.clone(),
         kernel_gki_branch: kernel_gki_branch.clone(),
         gki_kernel_zip: if is_gki_route {
@@ -384,8 +471,9 @@ pub(crate) fn root_worker(
     // `keep_staging` keeps the work dir only in the latter case, the user's last resort.
     let mut manager_install_failed_path: Option<std::path::PathBuf> = None;
     let mut skroot_root_key = None;
+    let mut manager_flash_warning = false;
     let mut keep_staging = false;
-    let manager_installed_pre_edl = if adb_ready_at_start {
+    let manager_installed_pre_edl = if adb_ready_at_start && detected.is_some() {
         if let Some(path) = manager_apk.as_ref() {
             phases.mark_writes_started();
             match install_root_manager_apk(path) {
@@ -413,22 +501,62 @@ pub(crate) fn root_worker(
     // EDL -> system reset; once a write began, stay in EDL rather than reboot into a half-written
     // AVB image set.
     let mut writes_started = false;
+    // A failed slot check leaves Android running. Only attempt EDL
+    // recovery once the transition has succeeded.
+    live!("[Root] {}", phases.marker(3));
+    let expected = transition_to_edl_for_slot(conn, observation)
+        .inspect_err(|_| crate::reset_if_in_edl(&loader))?;
     let device_phase_result: std::result::Result<(), String> =
         (|| -> std::result::Result<(), String> {
-            // Phase 3/8 — Enter EDL mode.
-            live!("[Root] {}", phases.marker(3));
-            transition_to_edl(conn)?;
-
-            // The target was resolved once before payload staging. Geometry
-            // resolves from GPT by its partition label.
-            let base_name = manager_cfg.root_image_target.partition_base();
-            // `slot_suffix` was resolved at Phase 1 and propagated via `RootPipelineConfig`; it is `_a` or
-            // `_b` here.
-            let root_primary = format!("{base_name}{slot_suffix}");
+            live!("[Root] {}", phases.marker(4));
+            let mut session = open_edl_session(&loader)?;
+            crate::verify_edl_slot(expected, || session.active_slot_suffix())?;
+            let mut dump_image = |target: RootImageTarget| -> Result<_, String> {
+                let base_name = target.partition_base();
+                let label = format!("{base_name}{slot_suffix}");
+                let lun = ltbox_core::partition_lun::lun_for_partition(base_name)
+                    .ok_or_else(|| tr_args!("err_no_hardcoded_lun", partition = base_name))?;
+                let path = work_dir.join(target.filename());
+                live!("[Root] {}", ll.root_resolved(&label, lun));
+                session.dump_partition(&label, &path, 0, lun).map_err(|e| {
+                    tr_args!(
+                        "err_root_dump_partition_failed",
+                        partition = label,
+                        error = e
+                    )
+                })?;
+                let info = ltbox_patch::avb::extract_image_avb_info(&path).map_err(|error| {
+                    tr_args!(
+                        "err_root_image_inspect_failed",
+                        image = target.filename(),
+                        error = error.to_string()
+                    )
+                })?;
+                Ok((lun, ltbox_patch::avb::build_fingerprint(&info)))
+            };
+            let first_dump = dump_image(first_image)?;
+            let device_model =
+                resolve_root_model(&device_model, first_dump.1.as_deref(), skip_model_check)?;
+            // Skip-model-check permits identity mismatches, never an unsupported route.
+            if detected.is_none() {
+                check_dumped_root_image(
+                    first_dump.1.as_deref().unwrap_or_default(),
+                    device_model,
+                    is_gki_route,
+                    skip_model_check,
+                )?;
+            }
+            let target = resolve_root_image_target(pipe_family, is_gki_route, device_model);
+            manager_cfg.root_image_target = target;
+            manager_cfg.rebuild_vbmeta = root_run_rebuilds_vbmeta(target, device_model);
+            let (root_lun, fingerprint) = if target == first_image {
+                first_dump
+            } else {
+                dump_image(target)?
+            };
+            let base_name = target.partition_base();
             let vbmeta_primary = format!("vbmeta{slot_suffix}");
-            let root_lun = ltbox_core::partition_lun::lun_for_partition(base_name)
-                .ok_or_else(|| tr_args!("err_no_hardcoded_lun", partition = base_name))?;
-            let root_image_name = manager_cfg.root_image_target.filename();
+            let root_image_name = target.filename();
             let owner_unresolved = |details: String| {
                 tr_args!(
                     "err_root_vbmeta_owner_unresolved",
@@ -436,10 +564,6 @@ pub(crate) fn root_worker(
                     details = details
                 )
             };
-            live!("[Root] {}", ll.root_resolved(&root_primary, root_lun));
-
-            // Phase 4/8 — Read stock AVB-protected root images.
-            live!("[Root] {}", phases.marker(4));
             // Hoisted so Phase 6 can echo the path. The directory is reserved
             // only after every required dump has been verified, immediately
             // before the first patch/write operation.
@@ -456,55 +580,25 @@ pub(crate) fn root_worker(
             // region GBL here and flash it with the patched root target image at Phase 6.
             let mut root_efisp_efi: Option<std::path::PathBuf> = None;
             {
-                let mut session = open_edl_session(&loader)?;
+                let mut session = session;
                 let dumped_root_image = work_dir.join(root_image_name);
                 let dumped_vbmeta = work_dir.join("vbmeta.img");
-                // `dump_partition` scans the LUN's GPT for the named partition. The root target is read first:
-                // every route needs it, and it carries the same build fingerprint as vbmeta
-                // (`com.android.build.<part>.fingerprint`), so the model cross-check below needs no separate
-                // vbmeta dump on devices that chain the target.
-                session
-                    .dump_partition(&root_primary, &dumped_root_image, 0, root_lun)
-                    .map_err(|e| {
-                        tr_args!(
-                            "err_root_dump_partition_failed",
-                            partition = root_primary,
-                            error = e
-                        )
-                    })?;
-
-                // The model was detected over ADB/Fastboot before EDL. Verify
-                // the dumped AVB image agrees before patching or flashing it.
-                // The shared matcher treats TB320FC and LAVIETab9QHD1 as
-                // equivalent.
-                let root_image_info = ltbox_patch::avb::extract_image_avb_info(&dumped_root_image)
-                    .map_err(|error| {
-                        tr_args!(
-                            "err_root_image_inspect_failed",
-                            image = root_image_name,
-                            error = error.to_string()
-                        )
-                    })?;
-                // "Skip model check": an image that names no model, or carries
-                // no fingerprint at all, still runs (empty = unidentified).
-                let skip_model_check = ltbox_core::model::skip_model_check();
-                let root_image_fingerprint =
-                    match ltbox_patch::avb::build_fingerprint(&root_image_info) {
-                        Some(fingerprint) => fingerprint,
-                        None if skip_model_check => String::new(),
-                        None => {
-                            return Err(tr_args!(
-                                "err_root_image_fingerprint_missing",
-                                image = root_image_name
-                            ));
-                        }
-                    };
+                let root_image_fingerprint = match fingerprint {
+                    Some(fingerprint) => fingerprint,
+                    None if skip_model_check => String::new(),
+                    None => {
+                        return Err(tr_args!(
+                            "err_root_image_fingerprint_missing",
+                            image = root_image_name
+                        ));
+                    }
+                };
                 if skip_model_check {
                     live_tr!("Root", "live_model_check_skipped_setting");
                 }
                 let dumped = check_dumped_root_image(
                     &root_image_fingerprint,
-                    &device_model,
+                    device_model,
                     is_gki_route,
                     skip_model_check,
                 )?;
@@ -520,7 +614,7 @@ pub(crate) fn root_worker(
 
                 // Read parents only when the root target needs a hash rebuild.
                 // GBL and chained boot routes retain their existing exclusions.
-                vbmeta_backed_up = rebuild_vbmeta && !uses_gbl;
+                vbmeta_backed_up = manager_cfg.rebuild_vbmeta && !uses_gbl;
                 if vbmeta_backed_up {
                     let lun = ltbox_patch::avb::VbmetaOwner::Vbmeta
                         .lun()
@@ -570,12 +664,12 @@ pub(crate) fn root_worker(
                 if uses_gbl {
                     let efi_dir = ltbox_core::app_paths::work_dir_for("root_efisp");
                     root_efisp_efi =
-                        prepare_canoe_efisp(&mut session, &slot_suffix, None, &work_dir, &efi_dir)?;
+                        prepare_canoe_efisp(&mut session, slot_suffix, None, &work_dir, &efi_dir)?;
                 }
                 // Stock-image safety net for Unroot, captured before the irreversible patch + flash. A copy
                 // failure aborts the run. A fresh directory per root operation means no earlier backup is
                 // overwritten.
-                let actual_backup_dir = create_backup_dir("root", &device_model).map_err(|e| {
+                let actual_backup_dir = create_backup_dir("root", device_model).map_err(|e| {
                     tr_args!(
                         "err_root_backup_dir_failed",
                         path = "backup/root",
@@ -609,9 +703,9 @@ pub(crate) fn root_worker(
                 if let Err(error) = write_backup_manifest(
                     &actual_backup_dir,
                     "root",
-                    &device_model,
+                    device_model,
                     Some(root_image_fingerprint.as_str()).filter(|fp| !fp.is_empty()),
-                    Some(slot_suffix.as_str()),
+                    Some(slot_suffix),
                 ) {
                     live_tr!("Backup", "log_backup_manifest_failed", error = error);
                 }
@@ -756,6 +850,7 @@ pub(crate) fn root_worker(
             // safe there; SKRoot has no manager that rewrites boot.
             if !uses_gbl && !is_skroot_route {
                 live_tr!("Root", "log_root_manager_app_flash_warning");
+                manager_flash_warning = true;
             }
             Ok(())
         })();
@@ -767,7 +862,10 @@ pub(crate) fn root_worker(
             if !keep_staging {
                 let _ = std::fs::remove_dir_all(&base);
             }
-            Ok(RootWorkerResult { skroot_root_key })
+            Ok(RootWorkerResult {
+                skroot_root_key,
+                manager_flash_warning,
+            })
         }
         Err(e) => {
             if !should_reset_after_root_device_error(writes_started) {
@@ -810,10 +908,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn magisk_preflight_gates_userdata_and_distinguishes_missing_mounts() {
+        let mounts = "1 0 8:1 / /data rw - ext4 /dev/block/by-name/userdata rw";
+        assert_eq!(magisk_preflight("", "", "", ""), None);
+        assert_eq!(
+            magisk_preflight(mounts, "encrypted", "file", "false"),
+            Some(("file", Some("userdata".into())))
+        );
+        assert_eq!(
+            magisk_preflight(mounts, "encrypted", "file", "true"),
+            Some(("metadata", None))
+        );
+    }
+
+    #[test]
     fn skroot_result_debug_redacts_key_and_backup_preserves_it() {
         let key = "test-secret-key";
         let result = RootWorkerResult {
             skroot_root_key: Some(key.into()),
+            manager_flash_warning: false,
         };
         assert!(!format!("{result:?}").contains(key));
         let dir = tempfile::tempdir().unwrap();
@@ -892,6 +1005,32 @@ mod tests {
     #[test]
     fn post_write_failures_leave_device_in_edl() {
         assert!(!should_reset_after_root_device_error(true));
+    }
+
+    #[test]
+    fn unknown_root_model_uses_fingerprint_before_ramdisk_selection() {
+        use ltbox_patch::root_pipeline::{
+            RootFamily, RootImageTarget, resolve_root_image_target, root_run_rebuilds_vbmeta,
+        };
+        for detected in ["", "unknown"] {
+            let model =
+                resolve_root_model(detected, Some("Lenovo/TB320FC/device:15"), false).unwrap();
+            assert_eq!(model, "TB320FC");
+            let target = resolve_root_image_target(RootFamily::Magisk, false, model);
+            assert_eq!(target, RootImageTarget::Boot);
+            assert!(root_run_rebuilds_vbmeta(target, model));
+            assert!(resolve_root_model(detected, None, false).is_err());
+            assert!(resolve_root_model(detected, Some("unknown"), false).is_err());
+            assert_eq!(
+                resolve_root_model(detected, Some("Lenovo/TB320FC/device:15"), true).unwrap(),
+                detected
+            );
+            let generic = resolve_root_model(detected, None, true).unwrap();
+            assert_eq!(
+                resolve_root_image_target(RootFamily::Magisk, false, generic),
+                RootImageTarget::InitBoot
+            );
+        }
     }
 
     #[test]

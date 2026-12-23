@@ -133,8 +133,7 @@ const TB323FU: ModelCapabilities = ModelCapabilities {
     ..GENERIC
 };
 /// TB324ZC shares TB323FU's efisp/GBL route, multi-image Sahara manifest and
-/// dual USB-C ports, but ships PRC-only firmware and, like TB322FC, does not
-/// enforce rollback protection (confirmed on hardware).
+/// dual USB-C ports, but ships PRC-only firmware.
 const TB324ZC: ModelCapabilities = ModelCapabilities {
     rescue: false,
     root_uses_gbl: true,
@@ -142,7 +141,7 @@ const TB324ZC: ModelCapabilities = ModelCapabilities {
     dual_usb: true,
     prc_only: true,
     region_avb_conversion: false,
-    rollback: RollbackPolicy::Unprotected,
+    rollback: RollbackPolicy::Gbl,
     country_partitions: &["proinfo", "persist"],
     ..GENERIC
 };
@@ -187,6 +186,29 @@ const PROFILES: [(&str, &ModelCapabilities); 11] = [
     (LAVIE_TAB_9QHD1_MODEL, &TB320FC),
 ];
 
+/// Known codename for `model`, canonicalizing a case-insensitive model token.
+/// Returns `None` for models without a codename in the table.
+pub fn codename_for_model(model: &str) -> Option<&'static str> {
+    let canonical = known_model(model).unwrap_or(model);
+    CODENAMES
+        .iter()
+        .find(|(_, mapped)| *mapped == canonical)
+        .map(|(codename, _)| *codename)
+}
+
+/// Canonical model for a known device codename.
+pub fn model_for_codename(codename: &str) -> Option<&'static str> {
+    CODENAMES
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(codename))
+        .map(|(_, model)| *model)
+}
+
+/// Known `(codename, canonical model)` pairs.
+pub fn model_codenames() -> impl Iterator<Item = (&'static str, &'static str)> {
+    CODENAMES.into_iter()
+}
+
 /// Whether a fingerprint names the codename of model `model`.
 pub(super) fn codename_names_model(fp: &str, model: &str) -> bool {
     CODENAMES
@@ -203,6 +225,10 @@ fn names_profile(fp: &str, name: &str) -> bool {
 /// `ro.product.model` read as `TB 320FC` resolves). `None` for an empty or
 /// unrecognized name; unlike [`capabilities`] there is no generic fallback.
 pub fn known_model(name: &str) -> Option<&'static str> {
+    known_profile(name).map(|(model, _)| model)
+}
+
+fn known_profile(name: &str) -> Option<(&'static str, &'static ModelCapabilities)> {
     let name = name.replace(' ', "");
     if name.is_empty() {
         return None;
@@ -210,7 +236,7 @@ pub fn known_model(name: &str) -> Option<&'static str> {
     PROFILES
         .iter()
         .find(|(profile, _)| profile.eq_ignore_ascii_case(&name))
-        .map(|(profile, _)| *profile)
+        .copied()
 }
 
 /// Whether a fingerprint names at least one known model, by token or codename.
@@ -218,14 +244,11 @@ pub fn fingerprint_names_known_model(fp: &str) -> bool {
     fingerprint_models(fp).next().is_some()
 }
 
-/// Resolve an exact model name, ignoring ASCII case, or use the generic profile.
+/// Resolve a model name like [`known_model`], or use the generic profile.
 ///
 /// This fallback does not authorize an unknown physical device for operations.
 pub fn capabilities(model: &str) -> &'static ModelCapabilities {
-    PROFILES
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(model))
-        .map_or(&GENERIC, |(_, profile)| *profile)
+    known_profile(model).map_or(&GENERIC, |(_, profile)| profile)
 }
 
 /// Resolve a case-sensitive model token with alphanumeric boundaries.
@@ -270,20 +293,16 @@ mod tests {
     use super::*;
 
     /// TB324ZC shares TB323FU's exploit route and dual USB-C hardware but not
-    /// its region or rollback protection.
+    /// its region.
     #[test]
-    fn tb324zc_shares_the_gbl_route_and_dual_usb_but_is_prc_only_and_unprotected() {
+    fn tb324zc_shares_the_gbl_route_and_dual_usb_but_is_prc_only() {
         let tb324zc = capabilities("TB324ZC");
         let tb323fu = capabilities("TB323FU");
 
         assert!(tb324zc.root_uses_gbl);
         assert!(tb324zc.requires_sahara_manifest);
-        // TB323FU enforces rollback protection through GBL; TB324ZC, like
-        // TB322FC, enforces none.
-        assert_eq!(tb324zc.rollback, RollbackPolicy::Unprotected);
-        assert!(!tb324zc.rollback.is_protected());
-        assert_eq!(tb323fu.rollback, RollbackPolicy::Gbl);
-        assert!(tb323fu.rollback.is_protected());
+        assert_eq!(tb324zc.rollback, RollbackPolicy::Gbl);
+        assert!(tb324zc.rollback.is_protected());
         assert!(tb324zc.gki_root);
         assert!(!tb324zc.rescue);
         assert!(!tb324zc.region_avb_conversion);
@@ -338,6 +357,8 @@ mod tests {
                 "{fp}"
             );
             assert_eq!(known_model(model), Some(model), "{model}");
+            assert_eq!(codename_for_model(model), Some(codename), "{model}");
+            assert_eq!(model_for_codename(codename), Some(model), "{codename}");
         }
     }
 
@@ -405,17 +426,17 @@ mod tests {
 
     #[test]
     fn exact_model_names_accept_case_and_lavie_but_reject_suffixes() {
-        for model in ["TB320FC", "tb320fc", "LAVIETab9QHD1", "lavietab9qhd1"] {
+        for model in [
+            "TB320FC",
+            "tb320fc",
+            " TB320FC",
+            " tb 320fc ",
+            "LAVIETab9QHD1",
+            "lavietab9qhd1",
+        ] {
             assert_eq!(capabilities(model), &TB320FC, "{model}");
         }
-        for model in [
-            "",
-            "Generic",
-            "unknown",
-            "TB320FCX",
-            " TB320FC",
-            "TB376FC_ROW",
-        ] {
+        for model in ["", "Generic", "unknown", "TB320FCX", "TB376FC_ROW"] {
             assert_eq!(capabilities(model), &GENERIC, "{model}");
         }
     }

@@ -192,6 +192,7 @@ fn call_builder(
         manual,
         force_resign,
         vbmeta_base,
+        ltbox_device::edl::FlashSlot::A,
     )
     .unwrap_or_else(|error| panic!("overlay builder failed: {error}"))
 }
@@ -400,6 +401,37 @@ fn automatic_and_manual_targets_are_exact() {
 }
 
 #[test]
+fn slot_b_overlays_never_name_a_slot_a_partition() {
+    let fixture = Fixture::new();
+    let build = |slot, name| {
+        build_testkey_arb_overlays_for_floors(
+            &fixture.firmware,
+            &fixture.fresh_work(name),
+            (0, 0),
+            None,
+            true,
+            None,
+            slot,
+        )
+        .unwrap()
+        .0
+    };
+    let a = build(ltbox_device::edl::FlashSlot::A, "slot-a");
+    let b = build(ltbox_device::edl::FlashSlot::B, "slot-b");
+    assert!(b.iter().any(|(label, _, _)| label == "vbmeta_b"));
+    assert!(b.iter().all(|(label, _, _)| !label.ends_with("_a")));
+    let expected: Vec<_> = a
+        .iter()
+        .map(|(label, _, _)| match label.strip_suffix("_a") {
+            Some(base) => format!("{base}_b"),
+            None => label.clone(),
+        })
+        .collect();
+    let labels: Vec<_> = b.iter().map(|(label, _, _)| label.clone()).collect();
+    assert_eq!(labels, expected);
+}
+
+#[test]
 fn below_floor_fails_before_staging_any_output() {
     let fixture = Fixture::new();
     let work = fixture.fresh_work("invalid-floor");
@@ -413,6 +445,7 @@ fn below_floor_fails_before_staging_any_output() {
         }),
         false,
         None,
+        ltbox_device::edl::FlashSlot::A,
     )
     .expect_err("below-floor manual target must be rejected");
     assert!(

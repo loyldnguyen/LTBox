@@ -203,7 +203,7 @@ pub(crate) struct App {
     /// Reuse the loader a model last uploaded successfully, skipping its loader
     /// step. Off means every loader prompt shows its picker.
     pub(crate) remember_edl_loader: bool,
-    /// Consent to the `gh-proxy.com` relay; mirrored into
+    /// Consent to the GitHub relays; mirrored into
     /// `ltbox_core::github_relay`, which the download paths read.
     pub(crate) github_relay_allowed: bool,
     /// "Skip model check"; mirrored into `ltbox_core::model`, which the
@@ -285,6 +285,12 @@ pub(crate) struct App {
     pub(crate) simple_flash: SimpleFlashWizard,
     /// Which Advanced sub-wizard is open; see `AdvancedWizardOpen`.
     pub(crate) advanced_wizard_open: AdvancedWizardOpen,
+    /// Bumped whenever a non-modal picker reply could no longer belong to the
+    /// screen or device that opened it; see `PickerOrigin`.
+    pub(crate) picker_epoch: u64,
+    /// Last nonempty serial a poll identified. Unlike the snapshot's serial it
+    /// survives a disconnect, so a swapped device is told from a reconnect.
+    pub(crate) last_identified_serial: Option<String>,
     /// Latest live firmware flash progress snapshot for the shared exec card.
     pub(crate) flash_progress: Option<ltbox_device::edl::FlashProgress>,
     pub(crate) log_popup_open: bool,
@@ -324,6 +330,12 @@ impl PickerTarget {
     }
 }
 
+/// Accent seed restored at startup. A code this build no longer offers (a
+/// retired seed such as "rose") falls back to the default seed.
+pub(crate) fn startup_theme_seed(saved: &str) -> ThemeSeed {
+    ThemeSeed::from_code(saved).unwrap_or_default()
+}
+
 impl Default for App {
     fn default() -> Self {
         let persisted = settings_store::load();
@@ -338,7 +350,7 @@ impl Default for App {
                 ThemeChoice::System
             }
         });
-        let theme_seed = ThemeSeed::from_code(&persisted.theme_seed).unwrap_or_default();
+        let theme_seed = startup_theme_seed(&persisted.theme_seed);
         let qcom_driver_mode = effective_qcom_driver_mode(
             ltbox_device::driver::QcomDriverMode::from_code(&persisted.qcom_driver_mode),
         );
@@ -458,6 +470,8 @@ impl Default for App {
             flash_phys: FlashPhysWizard::default(),
             simple_flash: SimpleFlashWizard::default(),
             advanced_wizard_open: AdvancedWizardOpen::default(),
+            picker_epoch: 0,
+            last_identified_serial: None,
             flash_progress: None,
             log_popup_open: false,
             #[cfg(feature = "demo")]

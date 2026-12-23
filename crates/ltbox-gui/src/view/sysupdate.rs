@@ -2,7 +2,7 @@
 
 use crate::focus_button::button;
 use crate::*;
-use iced::widget::{column, container, row, text};
+use iced::widget::{column, container, row, scrollable, text};
 use iced::{Element, Length, Theme};
 
 fn cumulative_flash_percent(snapshot: &ltbox_device::edl::FlashProgress) -> u8 {
@@ -39,6 +39,18 @@ fn format_exec_duration(duration: std::time::Duration) -> String {
         format!("{hours:02}:{minutes:02}:{seconds:02}")
     } else {
         format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+/// Label key and role of the Confirm step's start button. Disable and Enable
+/// OTA undo each other, so they read as a normal action named after itself;
+/// Boot Recovery rewrites vendor_boot and keeps the destructive Start.
+fn sysupdate_start_button(action: Option<SysUpdateAction>) -> (&'static str, WizardPrimaryRole) {
+    match action {
+        Some(action @ (SysUpdateAction::Disable | SysUpdateAction::Enable)) => {
+            (action.label_key(), WizardPrimaryRole::Primary)
+        }
+        Some(SysUpdateAction::Rescue) | None => ("btn_start", WizardPrimaryRole::Destructive),
     }
 }
 
@@ -79,17 +91,13 @@ impl App {
         // The exec step has no nav row.
         let nav = if !is_exec {
             let is_start = self.sysupdate.is_on_confirm_step();
-            let label_owned = if is_start {
-                self.t("btn_start").to_string()
+            let (label_key, primary_role) = if is_start {
+                sysupdate_start_button(self.sysupdate.action)
             } else {
-                self.t("btn_next").to_string()
+                ("btn_next", WizardPrimaryRole::Primary)
             };
+            let label_owned = self.t(label_key).to_string();
             let can = self.sysupdate_nav_can();
-            let primary_role = if is_start {
-                WizardPrimaryRole::Destructive
-            } else {
-                WizardPrimaryRole::Primary
-            };
             wizard_nav(
                 WizardLeadingAction::back_if(self.sysupdate.step() != SysUpdateStep::Action),
                 &label_owned,
@@ -335,6 +343,20 @@ impl App {
     /// Alias of [`Self::exec_step_view`] kept for the full-flash call sites.
     pub(crate) fn exec_step_view_with_inline_log(&self) -> Element<'_, Message> {
         self.exec_step_view_layout()
+    }
+
+    fn root_manager_warning_banner(&self) -> Element<'_, Message> {
+        self.message_banner(
+            BannerSeverity::Warning,
+            icon::banner_warning(),
+            self.t("root_manager_warning_title").to_string(),
+            text(self.t("root_manager_warning_body").to_string())
+                .size(theme::text_size::BODY_MEDIUM)
+                .line_height(iced::widget::text::LineHeight::Absolute(20.0.into()))
+                .style(warning_container_text_style)
+                .width(Length::Fill)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
     }
 
     fn exec_step_view_layout(&self) -> Element<'_, Message> {
@@ -645,13 +667,18 @@ impl App {
             WindowSizeClass::Expanded => Length::Fixed(340.0),
             WindowSizeClass::Compact => Length::Fixed(260.0),
         };
-        let checklist = container(checklist_rows)
-            .padding([8, 16])
-            .width(checklist_width)
-            .height(Length::Fill)
-            .style(|t: &Theme| {
-                theme::surface_card_style(t, theme::SurfaceLevel::Default, theme::shape::MD)
-            });
+        let checklist = container(
+            scrollable(checklist_rows)
+                .style(m3_scrollable_style)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding([8, 16])
+        .width(checklist_width)
+        .height(Length::Fill)
+        .style(|t: &Theme| {
+            theme::surface_card_style(t, theme::SurfaceLevel::Default, theme::shape::MD)
+        });
 
         let save_action: Element<'_, Message> = button(
             text(self.t("btn_save").to_string())
@@ -729,7 +756,15 @@ impl App {
             };
         }
 
+        // The root warning sits below the log, above the action buttons, where
+        // the run ends; the log keeps its own copy of the line.
+        let manager_warning = (self.current_view == View::Root
+            && !is_busy
+            && !is_error
+            && self.root.manager_flash_warning)
+            .then(|| self.root_manager_warning_banner());
         let content = column![step_card, details]
+            .push(manager_warning)
             .spacing(16.0)
             .padding(16.0)
             .width(Length::Fill)
@@ -758,7 +793,24 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{cumulative_flash_percent, current_partition_size};
+    use super::{cumulative_flash_percent, current_partition_size, sysupdate_start_button};
+    use crate::{SysUpdateAction, WizardPrimaryRole};
+
+    #[test]
+    fn ota_toggles_start_as_primary_named_actions_and_rescue_stays_destructive() {
+        assert_eq!(
+            sysupdate_start_button(Some(SysUpdateAction::Disable)),
+            ("sysupdate_disable", WizardPrimaryRole::Primary)
+        );
+        assert_eq!(
+            sysupdate_start_button(Some(SysUpdateAction::Enable)),
+            ("sysupdate_enable", WizardPrimaryRole::Primary)
+        );
+        assert_eq!(
+            sysupdate_start_button(Some(SysUpdateAction::Rescue)),
+            ("btn_start", WizardPrimaryRole::Destructive)
+        );
+    }
 
     #[test]
     fn overall_flash_percent_uses_operation_bytes_not_current_partition() {

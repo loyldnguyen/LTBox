@@ -226,6 +226,8 @@ pub fn extract_image_avb_info(image_path: &Path) -> Result<AvbImageInfo> {
                 hash_algorithm,
                 partition_name: pn,
                 salt: s,
+                flags: hash_flags,
+                digest,
                 ..
             } => {
                 hash_descriptor_count += 1;
@@ -235,6 +237,18 @@ pub fn extract_image_avb_info(image_path: &Path) -> Result<AvbImageInfo> {
                 if partition_name.is_none() {
                     partition_name = Some(pn.clone());
                     salt = Some(s.clone());
+                }
+                // A re-added footer cannot keep these: a persistent digest lives in
+                // device storage the patched payload no longer matches, and
+                // DO_NOT_USE_AB changes which partition libavb verifies. Refuse
+                // them rather than silently clear them.
+                // libavb AVB_HASH_DESCRIPTOR_FLAGS_DO_NOT_USE_AB.
+                if *hash_flags & 1 != 0 {
+                    unreproducible_descriptor_kinds.push("Hash with DO_NOT_USE_AB".to_string());
+                }
+                if digest.is_empty() {
+                    unreproducible_descriptor_kinds
+                        .push("Hash with a persistent digest".to_string());
                 }
             }
             avbtool_rs::info::DescriptorInfo::Hashtree {
@@ -282,6 +296,23 @@ pub fn extract_image_avb_info(image_path: &Path) -> Result<AvbImageInfo> {
         hash_descriptor_count,
         unreproducible_descriptor_kinds,
     })
+}
+
+pub(crate) fn vendor_boot_info(path: &Path) -> Result<(AvbImageInfo, u64)> {
+    let info = extract_image_avb_info(path)?;
+    let size = info
+        .original_image_size
+        .ok_or_else(|| LtboxError::Avb(format!("{} has no appended AVB footer", path.display())))?;
+    if info.hash_descriptor_count != 1
+        || info.partition_name.as_deref() != Some("vendor_boot")
+        || !info.unreproducible_descriptor_kinds.is_empty()
+    {
+        return Err(LtboxError::Avb(format!(
+            "{} must contain exactly one vendor_boot Hash descriptor and only optional properties",
+            path.display()
+        )));
+    }
+    Ok((info, size))
 }
 
 /// A chain partition descriptor a vbmeta declares: the partition name and
@@ -487,6 +518,43 @@ pub fn rebuild_root_vbmeta_owner(
     partition: &str,
     key: &str,
 ) -> Result<()> {
+    rebuild_hash_owner(output, original, root_image, partition, Some(key))
+}
+
+/// Refresh `partition`'s Hash descriptor in an unsigned (NONE) parent vbmeta.
+/// A parent that does not describe `partition` pins nothing about it and is
+/// copied as is; returns `false` in that case, `true` after a rebuild.
+pub(crate) fn rebuild_unsigned_owner(
+    output: &Path,
+    original: &Path,
+    image: &Path,
+    partition: &str,
+) -> Result<bool> {
+    let before = avbtool_rs::image::inspect_avb_image(original)
+        .map_err(|error| LtboxError::Avb(error.to_string()))?;
+    let describes = before.descriptors.iter().any(|descriptor| {
+        matches!(descriptor, avbtool_rs::info::DescriptorInfo::Hash { partition_name, .. } if partition_name == partition)
+    });
+    if !describes {
+        if before.algorithm_name != "NONE" || before.public_key_sha1.is_some() {
+            return Err(LtboxError::Avb(
+                "Refusing to drop a vbmeta signature".into(),
+            ));
+        }
+        std::fs::copy(original, output)?;
+        return Ok(false);
+    }
+    rebuild_hash_owner(output, original, image, partition, None)?;
+    Ok(true)
+}
+
+fn rebuild_hash_owner(
+    output: &Path,
+    original: &Path,
+    root_image: &Path,
+    partition: &str,
+    key: Option<&str>,
+) -> Result<()> {
     let before = avbtool_rs::image::inspect_avb_image(original)
         .map_err(|error| LtboxError::Avb(error.to_string()))?;
     // Both sides must carry exactly one hash, not a first-match approximation.
@@ -499,13 +567,44 @@ pub fn rebuild_root_vbmeta_owner(
             *descriptor = replacement.clone();
         }
     }
-    rebuild_vbmeta_with_partition_descriptors(
-        output,
-        original,
-        &[root_image],
-        key,
-        Some(&before.algorithm_name),
-    )?;
+    if let Some(key) = key {
+        rebuild_vbmeta_with_partition_descriptors(
+            output,
+            original,
+            &[root_image],
+            key,
+            Some(&before.algorithm_name),
+        )?;
+    } else {
+        if before.algorithm_name != "NONE" || before.public_key_sha1.is_some() {
+            return Err(LtboxError::Avb(
+                "Refusing to drop a vbmeta signature".into(),
+            ));
+        }
+        let blob = avbtool_rs::image::load_vbmeta_blob(original)
+            .map_err(|e| LtboxError::Avb(e.to_string()))?;
+        let metadata = avbtool_rs::image::extract_public_key_metadata(&before.header, &blob)
+            .map_err(|e| LtboxError::Avb(e.to_string()))?;
+        let args = avbtool_rs::builder::VbmetaImageArgs {
+            algorithm_name: "NONE".into(),
+            key_spec: None,
+            public_key_metadata: (!metadata.is_empty()).then_some(metadata),
+            rollback_index: before.header.rollback_index,
+            flags: before.header.flags,
+            rollback_index_location: before.header.rollback_index_location,
+            properties: Vec::new(),
+            kernel_cmdlines: Vec::new(),
+            extra_descriptors: expected.clone(),
+            include_descriptors_from_images: Vec::new(),
+            chain_partitions: Vec::new(),
+            release_string: Some(before.header.release_string.clone()),
+            append_to_release_string: None,
+            padding_size: 0,
+        };
+        avbtool_rs::builder::make_vbmeta_image(output, &args)
+            .map_err(|e| LtboxError::Avb(format!("make_vbmeta_image: {e}")))?;
+        preserve_original_vbmeta_size(output, original)?;
+    }
     let after = avbtool_rs::image::inspect_avb_image(output)
         .map_err(|error| LtboxError::Avb(error.to_string()))?;
     if !descriptor_values_match(&expected, &after.descriptors) {
@@ -815,6 +914,47 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[test]
+    fn refooter_refuses_hash_descriptor_ab_flag_and_persistent_digest() {
+        for (do_not_use_ab, persistent) in [(true, false), (false, true), (true, true)] {
+            let temp = tempfile::tempdir().unwrap();
+            let stock = temp.path().join("stock.img");
+            let output = temp.path().join("output.img");
+            fs::write(&stock, vec![0x41; 4096]).unwrap();
+            avbtool_rs::footer::add_hash_footer(
+                &stock,
+                &avbtool_rs::footer::HashFooterArgs {
+                    partition_size: Some(128 * 1024),
+                    dynamic_partition_size: false,
+                    partition_name: "vendor_boot".to_string(),
+                    hash_algorithm: "sha256".to_string(),
+                    salt: Some(vec![0x11, 0x22]),
+                    chain_partitions: Vec::new(),
+                    algorithm_name: "NONE".to_string(),
+                    key_spec: None,
+                    public_key_metadata: None,
+                    rollback_index: 0,
+                    flags: 0,
+                    rollback_index_location: 0,
+                    properties: Vec::new(),
+                    kernel_cmdlines: Vec::new(),
+                    include_descriptors_from_images: Vec::new(),
+                    release_string: None,
+                    append_to_release_string: None,
+                    output_vbmeta_image: None,
+                    do_not_append_vbmeta_image: false,
+                    use_persistent_digest: persistent,
+                    do_not_use_ab,
+                },
+            )
+            .unwrap();
+            let info = extract_image_avb_info(&stock).unwrap();
+            fs::write(&output, vec![0x42; 4096]).unwrap();
+            let error = add_hash_footer(&output, &info, None, None).unwrap_err();
+            assert!(error.to_string().contains("Hash with"), "{error}");
+        }
     }
 
     #[test]
@@ -1178,13 +1318,10 @@ mod tests {
             }
 
             let vendor_boot_info = extract_image_avb_info(&vendor_boot).unwrap();
-            let patterns = region::RegionPatternSet::default();
             let replaced = region::patch_vendor_boot(
                 &vendor_boot,
                 &patched_vendor_boot,
                 region::RegionTarget::Prc,
-                &patterns.prc_patterns,
-                &patterns.row_patterns,
             )
             .unwrap();
             assert!(replaced > 0);

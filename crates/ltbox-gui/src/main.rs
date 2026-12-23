@@ -73,6 +73,7 @@ use device_snapshot::DeviceSnapshot;
 pub(crate) use layout_constraints::*;
 pub(crate) use loader::*;
 pub(crate) use message::*;
+pub(crate) use model::abl_analysis::*;
 pub(crate) use model::adb_tools::*;
 pub(crate) use model::country::*;
 pub(crate) use model::device::*;
@@ -201,6 +202,7 @@ const fn package_upgrade_command(
 }
 
 fn main() -> iced::Result {
+    install_panic_log();
     #[cfg(feature = "demo")]
     {
         let mut args = std::env::args_os().skip(1);
@@ -455,6 +457,87 @@ pub(crate) fn log_dir() -> std::path::PathBuf {
         .map(|d| d.join("ltbox").join("logs"))
         .filter(|d| d.to_str().is_some())
         .unwrap_or_else(|| std::env::temp_dir().join("ltbox-logs"))
+}
+
+fn format_panic_report(message: &str, location: &str, backtrace: &str) -> String {
+    format!("panic at {location}: {message}\nbacktrace:\n{backtrace}\n")
+}
+
+fn trim_panic_log(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    const KEEP: usize = 256 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() <= 1024 * 1024 {
+        return Ok(());
+    }
+    // Include the preceding byte so an already aligned first line survives.
+    file.seek(SeekFrom::End(-((KEEP + 1) as i64)))?;
+    let mut tail = vec![0; KEEP + 1];
+    file.read_exact(&mut tail)?;
+    let start = tail
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(tail.len(), |i| i + 1);
+    let retained = &tail[start..];
+    let mut output = std::fs::OpenOptions::new().write(true).open(path)?;
+    output.write_all(retained)?;
+    output.set_len(retained.len() as u64)
+}
+
+#[test]
+fn panic_log_trims_only_oversized_files_at_line_boundaries() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("panic.log");
+    let mut bytes = vec![b'x'; 1024 * 1024];
+    std::fs::write(&path, &bytes).unwrap();
+    trim_panic_log(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    bytes.extend_from_slice(b"\nlast line\n");
+    std::fs::write(&path, &bytes).unwrap();
+    trim_panic_log(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"last line\n");
+    let boundary = bytes.len() - 256 * 1024;
+    bytes[boundary - 1] = b'\n';
+    std::fs::write(&path, &bytes).unwrap();
+    trim_panic_log(&path).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), &bytes[boundary..]);
+}
+
+fn install_panic_log() {
+    use std::io::Write;
+
+    let directory = log_dir();
+    let path = directory.join("panic.log");
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // An abort may leave the asynchronous tracing writer no time to drain.
+        let _ = trim_panic_log(&path);
+        if std::fs::create_dir_all(&directory).is_ok()
+            && let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+        {
+            let report = format_panic_report(
+                info.payload_as_str().unwrap_or("non-string panic payload"),
+                &info
+                    .location()
+                    .map_or_else(|| "unknown".into(), ToString::to_string),
+                &std::backtrace::Backtrace::force_capture().to_string(),
+            );
+            let _ = file.write_all(report.as_bytes());
+        }
+        previous(info);
+    }));
+}
+
+#[test]
+fn panic_report_includes_location_message_and_backtrace() {
+    assert_eq!(
+        format_panic_report("failed", "worker.rs:12:4", "frame 1\nframe 2"),
+        "panic at worker.rs:12:4: failed\nbacktrace:\nframe 1\nframe 2\n"
+    );
 }
 
 /// Default `RUST_LOG` directives for the log file.

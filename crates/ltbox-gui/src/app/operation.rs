@@ -54,6 +54,9 @@ impl App {
     pub(crate) fn reset_operation_feedback(&mut self) {
         self.error_msg = None;
         self.operation_error = None;
+        // The root result banner belongs to the run that set it; a later
+        // operation replaces the result the Root exec screen shows.
+        self.root.manager_flash_warning = false;
         self.clear_flash_progress();
         // Both operation entry points pass through here, the last moment the
         // model is reliably readable: re-enumeration into EDL can blank the
@@ -144,7 +147,9 @@ impl App {
     }
 
     pub(crate) fn current_view_shows_shared_exec_surface(&self) -> bool {
-        self.current_view_has_inline_exec_surface() && !self.image_info_exec_active()
+        self.current_view_has_inline_exec_surface()
+            && !self.image_info_exec_active()
+            && !self.abl_analysis_exec_active()
     }
 
     pub(crate) fn should_show_error_banner(&self) -> bool {

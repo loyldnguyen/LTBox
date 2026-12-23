@@ -185,7 +185,8 @@ fn partition_file_button(
     glyph: iced::widget::Text<'static, Theme, iced::Renderer>,
     on_press: Option<Message>,
     clear: bool,
-) -> button::Button<'static, Message> {
+    tooltip_label: Option<String>,
+) -> Element<'static, Message> {
     let enabled = on_press.is_some();
     let mut action = button(
         container(glyph.size(15))
@@ -233,7 +234,18 @@ fn partition_file_button(
     if let Some(message) = on_press {
         action = action.on_press(message);
     }
-    action
+    if let Some(label) = tooltip_label {
+        widget::tooltip(
+            action,
+            container(text(label).size(11.0))
+                .padding([6, 10])
+                .style(|t: &Theme| theme::tooltip_style(t, theme::shape::SM)),
+            widget::tooltip::Position::Top,
+        )
+        .into()
+    } else {
+        action.into()
+    }
 }
 
 /// What one of the four EDL partition/physical tools puts into the shared
@@ -297,13 +309,20 @@ impl App {
                     wizard_step_body(self.t(step.title_key).to_string(), step.body),
                 )
             };
-            let leading_label = if step.leading == WizardLeadingAction::Cancel {
-                self.t("btn_cancel")
+            // Back on the loader step returns to the Advanced grid, so keep it
+            // as the single leading button instead of duplicating Cancel + Back.
+            let (leading_action, leading_label, back_msg) = if on_loader {
+                (WizardLeadingAction::Cancel, self.t("btn_back"), step.close)
             } else {
-                self.t("btn_back")
+                let label = if step.leading == WizardLeadingAction::Cancel {
+                    self.t("btn_cancel")
+                } else {
+                    self.t("btn_back")
+                };
+                (step.leading, label, step.back)
             };
             let nav = wizard_nav(
-                step.leading,
+                leading_action,
                 self.t(step.next_label_key),
                 if step.destructive {
                     WizardPrimaryRole::Destructive
@@ -313,7 +332,7 @@ impl App {
                 step.can_next,
                 step.block_reason,
                 leading_label,
-                if on_loader { step.close } else { step.back },
+                back_msg,
                 step.next,
             );
             (subtitle, step_bar, body, nav)
@@ -354,6 +373,8 @@ impl App {
             // Scan only reads the partition table; Start writes.
             next_label_key: match wizard.step {
                 FlashPartsStep::Loader => "btn_scan",
+                // An erase cannot be undone: the button says so.
+                FlashPartsStep::Confirm if wizard.erases_any() => "btn_start_wipe",
                 FlashPartsStep::Confirm => "btn_start",
                 FlashPartsStep::Select | FlashPartsStep::Exec => "btn_next",
             },
@@ -435,6 +456,7 @@ impl App {
     }
 
     pub(crate) fn flash_parts_loader_step(&self) -> Element<'_, Message> {
+        let origin = self.picker_origin();
         self.loader_picker_card(
             &self.flash_parts.loader_path,
             self.flash_parts
@@ -442,7 +464,12 @@ impl App {
                 .as_ref()
                 .or(self.flash_parts.scan_error.as_ref()),
             Message::FlashParts(FlashPartsMsg::FlashPartsSelectLoader),
-            |p| Message::FlashParts(FlashPartsMsg::FlashPartsLoaderChosen(Some(p))),
+            move |p| {
+                Message::FlashParts(FlashPartsMsg::FlashPartsLoaderChosen(
+                    origin.clone(),
+                    Some(p),
+                ))
+            },
         )
     }
 
@@ -590,17 +617,23 @@ impl App {
         let mut list =
             column![header, widget::rule::horizontal(1).style(shell_rule_style)].spacing(0);
         let mut any_visible = false;
-        for (idx, r) in self.flash_parts.visible_rows() {
+        for (_, r) in self.flash_parts.visible_rows() {
             any_visible = true;
+            let key = flash_row_key(r);
             let marker_cell: Element<'_, Message> = match r.state {
                 FlashRowState::Skip | FlashRowState::Write => container(focus_button::actionable(
                     iced::widget::checkbox(r.state == FlashRowState::Write)
                         .size(FLASH_PARTS_MARKER_SIZE)
-                        .on_toggle(move |_| {
-                            Message::FlashParts(FlashPartsMsg::FlashPartsToggleRow(idx))
+                        .on_toggle({
+                            let key = key.clone();
+                            move |_| {
+                                Message::FlashParts(FlashPartsMsg::FlashPartsToggleRow(key.clone()))
+                            }
                         })
                         .style(m3_checkbox_style),
-                    Some(Message::FlashParts(FlashPartsMsg::FlashPartsToggleRow(idx))),
+                    Some(Message::FlashParts(FlashPartsMsg::FlashPartsToggleRow(
+                        key.clone(),
+                    ))),
                 ))
                 // `center_x(Fill)` would override the fixed width and push data
                 // columns out of line with the header; align inside it instead.
@@ -619,7 +652,9 @@ impl App {
                 .padding(0)
                 .width(Length::Fixed(FLASH_PARTS_MARKER_CELL_WIDTH))
                 .height(Length::Fixed(FLASH_PARTS_ROW_HEIGHT))
-                .on_press(Message::FlashParts(FlashPartsMsg::FlashPartsToggleRow(idx)))
+                .on_press(Message::FlashParts(FlashPartsMsg::FlashPartsToggleRow(
+                    key.clone(),
+                )))
                 .style(md_text_btn_style)
                 .into(),
             };
@@ -629,38 +664,33 @@ impl App {
                     partition_file_button(
                         icon::fab_open_folder(),
                         Some(Message::FlashParts(FlashPartsMsg::FlashPartsPickRowFile(
-                            idx
+                            key.clone()
                         ))),
                         false,
+                        Some(self.t("btn_pick").to_string()),
                     ),
                     text("—").size(12.0).style(muted_style),
                 ]
                 .spacing(8)
                 .align_y(iced::Alignment::Center)
                 .into(),
-                (FlashRowState::Write, Some(path)) => {
-                    let file_disp = std::path::Path::new(path)
-                        .file_name()
-                        .map(|name| name.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.clone());
-                    row![
-                        partition_file_button(
-                            icon::fab_cancel(),
-                            Some(Message::FlashParts(FlashPartsMsg::FlashPartsClearRowFile(
-                                idx
-                            ),)),
-                            true,
-                        ),
-                        container(view::components::compact_review_path(&file_disp))
-                            .width(Length::Fill),
-                    ]
-                    .spacing(8)
-                    .align_y(iced::Alignment::Center)
-                    .into()
-                }
+                (FlashRowState::Write, Some(path)) => row![
+                    partition_file_button(
+                        icon::fab_cancel(),
+                        Some(Message::FlashParts(FlashPartsMsg::FlashPartsClearRowFile(
+                            key.clone()
+                        ),)),
+                        true,
+                        Some(self.t("btn_clear").to_string()),
+                    ),
+                    container(view::components::compact_review_path(path)).width(Length::Fill),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .into(),
                 // Erase never owns a file; the Action column names the erase.
                 (FlashRowState::Erase, _) => row![
-                    partition_file_button(icon::fab_open_folder(), None, false),
+                    partition_file_button(icon::fab_open_folder(), None, false, None),
                     text("—").size(12.0),
                 ]
                 .spacing(8)
@@ -698,10 +728,13 @@ impl App {
                 text(r.lun.to_string())
                     .size(12.0)
                     .width(Length::Fixed(FLASH_PARTS_LUN_COLUMN_WIDTH)),
-                text(r.label.clone())
-                    .size(12.0)
-                    .width(Length::Fixed(FLASH_PARTS_LABEL_COLUMN_WIDTH))
-                    .wrapping(iced::widget::text::Wrapping::None),
+                container(
+                    text(r.label.clone())
+                        .size(12.0)
+                        .wrapping(iced::widget::text::Wrapping::None),
+                )
+                .width(Length::Fixed(FLASH_PARTS_LABEL_COLUMN_WIDTH))
+                .clip(true),
                 text(r.start_sector.to_string())
                     .size(12.0)
                     .width(Length::Fixed(FLASH_PARTS_START_COLUMN_WIDTH))
@@ -849,6 +882,9 @@ impl App {
                     )
                 };
                 groups.push(flash_review_group(heading, entries, erase));
+                if erase {
+                    groups.push(self.flash_parts_erase_ack());
+                }
             }
         }
         let mut leading = if self.flash_parts_nav_can() {
@@ -859,6 +895,24 @@ impl App {
         leading.push(self.confirm_device_row());
         leading.extend(groups);
         self.confirm_step_frame(leading, vec![], vec![])
+    }
+
+    /// Acknowledgement under the erase group; Start waits for it. Same
+    /// checkbox as the startup disclaimer's.
+    fn flash_parts_erase_ack(&self) -> Element<'_, Message> {
+        let checked = self.flash_parts.erase_ack;
+        focus_button::actionable(
+            iced::widget::checkbox(checked)
+                .label(self.t("flash_parts_confirm_erase_ack").to_string())
+                .on_toggle(|on| Message::FlashParts(FlashPartsMsg::FlashPartsEraseAckToggled(on)))
+                .size(20.0)
+                .spacing(12.0)
+                .text_size(theme::text_size::BODY_MEDIUM)
+                .style(m3_checkbox_style),
+            Some(Message::FlashParts(
+                FlashPartsMsg::FlashPartsEraseAckToggled(!checked),
+            )),
+        )
     }
 
     /// Footer gate shared by the partition and physical tools: a step that
@@ -894,11 +948,19 @@ impl App {
         )
     }
 
+    /// The device cause shows as soon as the plan is complete, before the
+    /// erase acknowledgement is ticked.
     pub(crate) fn flash_parts_nav_block_reason(&self) -> Option<String> {
         self.edl_nav_block_reason(
-            self.flash_parts.can_next(),
+            self.flash_parts.input_ready(),
             self.flash_parts_talks_to_device(),
         )
+        .or_else(|| {
+            (self.flash_parts.input_ready()
+                && self.flash_parts.erase_ack_missing()
+                && !self.operation.is_running())
+            .then(|| self.t("start_blocked_erase_ack").to_string())
+        })
     }
 
     /// Dump Partitions' Scan and Dump both talk to the device.
@@ -964,6 +1026,7 @@ impl App {
     }
 
     pub(crate) fn dump_parts_loader_step(&self) -> Element<'_, Message> {
+        let origin = self.picker_origin();
         self.loader_picker_card(
             &self.dump_parts.loader_path,
             self.dump_parts
@@ -971,7 +1034,9 @@ impl App {
                 .as_ref()
                 .or(self.dump_parts.scan_error.as_ref()),
             Message::DumpParts(DumpPartsMsg::DumpPartsSelectLoader),
-            |p| Message::DumpParts(DumpPartsMsg::DumpPartsLoaderChosen(Some(p))),
+            move |p| {
+                Message::DumpParts(DumpPartsMsg::DumpPartsLoaderChosen(origin.clone(), Some(p)))
+            },
         )
     }
 
@@ -1154,11 +1219,12 @@ impl App {
     }
 
     pub(crate) fn dump_phys_loader_step(&self) -> Element<'_, Message> {
+        let origin = self.picker_origin();
         self.loader_picker_card(
             &self.dump_phys.loader_path,
             self.dump_phys.loader_error.as_ref(),
             Message::DumpPhys(DumpPhysMsg::DumpPhysSelectLoader),
-            |p| Message::DumpPhys(DumpPhysMsg::DumpPhysLoaderChosen(Some(p))),
+            move |p| Message::DumpPhys(DumpPhysMsg::DumpPhysLoaderChosen(origin.clone(), Some(p))),
         )
     }
 
@@ -1235,11 +1301,14 @@ impl App {
     }
 
     pub(crate) fn flash_phys_loader_step(&self) -> Element<'_, Message> {
+        let origin = self.picker_origin();
         self.loader_picker_card(
             &self.flash_phys.loader_path,
             self.flash_phys.loader_error.as_ref(),
             Message::FlashPhys(FlashPhysMsg::FlashPhysSelectLoader),
-            |p| Message::FlashPhys(FlashPhysMsg::FlashPhysLoaderChosen(Some(p))),
+            move |p| {
+                Message::FlashPhys(FlashPhysMsg::FlashPhysLoaderChosen(origin.clone(), Some(p)))
+            },
         )
     }
 
@@ -1270,15 +1339,13 @@ impl App {
                 Some(Message::FlashPhys(FlashPhysMsg::FlashPhysToggleRow(idx))),
             );
 
-            let file_disp = self.flash_phys.file_paths[idx]
-                .as_ref()
-                .map(|p| {
-                    std::path::Path::new(p)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| p.clone())
-                })
-                .unwrap_or_default();
+            let file_value: Element<'_, Message> = match self.flash_phys.file_paths[idx].as_deref()
+            {
+                Some(path) => container(view::components::compact_review_path(path))
+                    .width(Length::Fill)
+                    .into(),
+                None => Space::new().width(Length::Fill).into(),
+            };
 
             // Same folder-button affordance as the partition table; a row
             // double-click would announce nothing.
@@ -1288,11 +1355,12 @@ impl App {
                     .size(12.0)
                     .width(Length::FillPortion(2)),
                 row![
-                    text(file_disp).size(12.0).width(Length::Fill),
+                    file_value,
                     partition_file_button(
                         icon::fab_open_folder(),
                         Some(Message::FlashPhys(FlashPhysMsg::FlashPhysPickRowFile(idx))),
                         false,
+                        Some(self.t("btn_pick").to_string()),
                     ),
                 ]
                 .spacing(8.0)
@@ -1327,14 +1395,17 @@ impl App {
             ]
             .spacing(4.0);
             for (lun, path) in &pairs {
-                let fname = std::path::Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| path.clone());
                 list = list.push(
-                    text(format!("• LUN {lun} ← {fname}"))
-                        .size(12.0)
-                        .style(muted_style),
+                    row![
+                        text(format!("• LUN {lun} ←"))
+                            .size(12.0)
+                            .style(muted_style)
+                            .wrapping(widget::text::Wrapping::None),
+                        container(view::components::compact_review_path(path)).width(Length::Fill),
+                    ]
+                    .spacing(6.0)
+                    .align_y(iced::Alignment::Center)
+                    .width(Length::Fill),
                 );
             }
             leading.push(container(list).padding(14.0).width(Length::Fill).into());

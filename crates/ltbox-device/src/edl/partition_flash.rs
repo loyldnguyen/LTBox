@@ -63,7 +63,7 @@ impl<'a> PreparedFlash<'a> {
                 num_sectors: span,
             });
         };
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let metadata = file.metadata()?;
         let file_len = metadata.len();
         if !metadata.is_file() || file_len == 0 {
@@ -71,6 +71,7 @@ impl<'a> PreparedFlash<'a> {
                 "Flash {label}: image must be a nonempty regular file"
             )));
         }
+        super::refuse_sparse_image(&mut file, file_len, label, path)?;
         if sector_size == 0 {
             return Err(EdlError::Session("Storage sector size is zero".into()));
         }
@@ -231,9 +232,10 @@ impl EdlSession {
                 sectors = image.num_sectors,
                 lun = request.lun
             );
-            qdl::firehose_program_storage_with_callbacks(
+            qdl::firehose_program_storage_planned(
                 &mut self.dev,
                 file,
+                Some(image.file_len),
                 request.label,
                 image.num_sectors,
                 request.slot,
@@ -246,7 +248,7 @@ impl EdlSession {
             )
             .map_err(|error| PartitionFlashError {
                 partition: request.label.to_string(),
-                source: EdlError::Session(format!("Partition write failed: {error}")),
+                source: EdlError::Session(format!("Partition write failed: {error:#}")),
             })?;
             live_tr!("EDL", "log_edl_flashed", part = request.label);
         }

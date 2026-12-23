@@ -3,7 +3,7 @@
 
 use crate::{
     ConnectionStatus, PhaseReporter, UnrootType, find_edl_loader, open_edl_session,
-    transition_to_edl,
+    transition_to_edl_for_slot,
 };
 use ltbox_core::{i18n::tr, live, live_tr, tr_args};
 
@@ -28,7 +28,7 @@ pub(crate) fn unroot_worker(
     conn: ConnectionStatus,
     phases: PhaseReporter,
 ) -> Result<(), String> {
-    // Where an abort has to leave the device. Captured before `transition_to_edl`
+    // Where an abort has to leave the device. Captured before `transition_to_edl_for_slot`
     // moves it: a user who was already in EDL stays there, anyone else goes back
     // to system.
     let edl_start = matches!(conn, ConnectionStatus::Edl);
@@ -107,8 +107,9 @@ pub(crate) fn unroot_worker(
     // Slot resolution must succeed: unroot writes the root target + vbmeta_<slot> from the backup
     // folder, and defaulting to `_a` on a `_b` device would restore stale stock blobs to the wrong
     // slot and leave the active slot rooted.
-    let slot = ltbox_device::controller::poll_active_slot(std::time::Duration::from_secs(30))
-        .map_err(|e| tr_args!("err_unroot_slot_resolve_failed", error = e))?;
+    let observation =
+        ltbox_device::controller::poll_active_slot_observed(std::time::Duration::from_secs(30))
+            .map_err(|e| tr_args!("err_unroot_slot_resolve_failed", error = e))?;
 
     // An explicit picker or remembered choice takes priority. Fall back to
     // scanning the backup folder only when no override was set, for users
@@ -128,6 +129,7 @@ pub(crate) fn unroot_worker(
     // The root image + vbmeta resolve through the static LUN map; GPT-by-name reads the slot's start
     // sector from the device. No rawprogram parse is needed; the loader's parent dir may hold no
     // firmware XML.
+    let slot = observation.slot.suffix();
     let root_image_label = format!("{base_part}{slot}");
     let vbm_label = backup
         .vbmeta_owner
@@ -159,10 +161,20 @@ pub(crate) fn unroot_worker(
     }
 
     live!("[Unroot] {}", phases.marker(2));
-    transition_to_edl(conn)?;
+    let expected = transition_to_edl_for_slot(conn, observation)
+        .inspect_err(|_| crate::reset_if_in_edl(&loader))?;
 
     live!("[Unroot] {}", phases.marker(3));
     let mut session = open_edl_session(&loader)?;
+    let reset_before_write = |session: &mut ltbox_device::edl::EdlSession| {
+        if edl_start {
+            let _ = session.reset_to_edl();
+        } else {
+            let _ = session.reset();
+        }
+    };
+    crate::verify_edl_slot(expected, || session.active_slot_suffix())
+        .inspect_err(|_| reset_before_write(&mut session))?;
 
     live!("[Unroot] {}", phases.marker(4));
     // Nothing to compare on the testkey efisp/GBL route: its root run never ran
@@ -176,17 +188,13 @@ pub(crate) fn unroot_worker(
             match verify_against_device(
                 &mut session,
                 backup,
-                &slot,
+                observation.slot,
                 &root_image_path,
                 vbmeta_path.as_deref(),
             ) {
                 Ok(verified) => verified,
                 Err(error) => {
-                    if edl_start {
-                        let _ = session.reset_to_edl();
-                    } else {
-                        let _ = session.reset();
-                    }
+                    reset_before_write(&mut session);
                     return Err(error);
                 }
             }
@@ -344,11 +352,12 @@ fn unroot_prep(
 fn verify_against_device(
     session: &mut ltbox_device::edl::EdlSession,
     backup: BackupContents,
-    slot: &str,
+    slot: ltbox_device::controller::Slot,
     root_image_path: &Path,
     vbmeta_path: Option<&Path>,
 ) -> Result<(PathBuf, Option<PathBuf>), String> {
     let base = backup.root_target.partition_base();
+    let slot = slot.suffix();
     let device_label = format!("{base}{slot}");
     let lun = ltbox_core::partition_lun::lun_for_partition(base)
         .ok_or_else(|| tr_args!("err_no_hardcoded_lun", partition = base))?;

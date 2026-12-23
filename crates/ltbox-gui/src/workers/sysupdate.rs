@@ -270,9 +270,12 @@ pub(crate) fn sysupdate_worker(
             }
 
             // Cross-check the firmware against the device model via the AVB vendor_boot fingerprint; abort
-            // the whole rescue if the dumped image was built for another model. Uses the first available
-            // vendor_boot dump (slots A/B carry the same fingerprint).
-            if let Some(vb_probe) = dumped.iter().find(|(b, _, _)| b == "vendor_boot") {
+            // the whole rescue if any dumped slot was built for another model or an unsupported one.
+            // Every slot is checked: slot B may carry other firmware than slot A.
+            // A slot whose vendor_boot could not be inspected was never checked:
+            // it stays out of the write plan even if a later read succeeds.
+            let mut unchecked_slots: Vec<String> = Vec::new();
+            for vb_probe in dumped.iter().filter(|(b, _, _)| b == "vendor_boot") {
                 match ltbox_patch::avb::extract_image_avb_info(&vb_probe.2) {
                     Ok(info) => {
                         if let Some(error) = ltbox_patch::avb::build_fingerprint(&info)
@@ -335,6 +338,7 @@ pub(crate) fn sysupdate_worker(
                             "live_rescue_avb_inspect_skip",
                             error = e.to_string()
                         );
+                        unchecked_slots.push(vb_probe.1.clone());
                     }
                 }
             }
@@ -342,18 +346,6 @@ pub(crate) fn sysupdate_worker(
             // Patch vendor_boot per region, rebuild its footer, then refresh
             // the matching vbmeta descriptor per slot.
             let target = region.to_target();
-            let prc_dot = vec![0x2E, 0x50, 0x52, 0x43]; // ".PRC"
-            let prc_i = vec![0x49, 0x50, 0x52, 0x43]; // "IPRC"
-            let row_dot = vec![0x2E, 0x52, 0x4F, 0x57]; // ".ROW"
-            let row_i = vec![0x49, 0x52, 0x4F, 0x57]; // "IROW"
-            let prc_patterns: Vec<(Vec<u8>, Vec<u8>)> = vec![
-                (prc_dot.clone(), row_dot.clone()),
-                (prc_i.clone(), row_i.clone()),
-            ];
-            let row_patterns: Vec<(Vec<u8>, Vec<u8>)> = vec![
-                (row_dot.clone(), prc_dot.clone()),
-                (row_i.clone(), prc_i.clone()),
-            ];
 
             ltbox_core::live!("[Rescue] {}", phases.marker(5));
             let mut flash_plan: Vec<(String, std::path::PathBuf)> = Vec::new();
@@ -366,6 +358,9 @@ pub(crate) fn sysupdate_worker(
                     live_tr!("Rescue", "live_rescue_slot_missing_dump", slot = slot);
                     continue;
                 };
+                if unchecked_slots.iter().any(|unchecked| unchecked == slot) {
+                    continue;
+                }
 
                 let vb_patched = work_dir.join(format!("vendor_boot_{slot}.patched.img"));
                 live_tr!(
@@ -377,13 +372,8 @@ pub(crate) fn sysupdate_worker(
                         RescueRegion::Row => "ROW",
                     }
                 );
-                let n = match ltbox_patch::region::patch_vendor_boot(
-                    &vb_src.2,
-                    &vb_patched,
-                    target,
-                    &prc_patterns,
-                    &row_patterns,
-                ) {
+                let n = match ltbox_patch::region::patch_vendor_boot(&vb_src.2, &vb_patched, target)
+                {
                     Ok(n) => n,
                     Err(e) => {
                         live_tr!(
@@ -477,13 +467,12 @@ pub(crate) fn sysupdate_worker(
                     }
                 };
                 let vbm_rebuilt = work_dir.join(format!("vbmeta_{slot}.rebuilt.img"));
-                let partition_images: [&std::path::Path; 1] = [vb_patched.as_path()];
-                if let Err(e) = ltbox_patch::avb::rebuild_vbmeta_with_partition_descriptors(
+                if let Err(e) = ltbox_patch::region::rebuild_region_vbmeta(
                     &vbm_rebuilt,
                     &vbm_src.2,
-                    &partition_images,
-                    vbm_key,
-                    Some(vbm_info.algorithm.as_str()),
+                    &vb_patched,
+                    &vb_info,
+                    Some((vbm_key, vbm_info.algorithm.as_str())),
                 ) {
                     live_tr!(
                         "Rescue",

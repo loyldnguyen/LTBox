@@ -7,6 +7,16 @@ use iced::{Element, Length, Theme};
 use ltbox_core::tr_args;
 
 impl App {
+    fn konabess_nav_block_reason(&self) -> Option<String> {
+        (!ltbox_core::model::capabilities(&self.device.model).konabess)
+            .then(|| tr_args!("model_unsupported", model = self.device.model.as_str()))
+            .or_else(|| {
+                (self.konabess.step == KonaBessStep::Loader)
+                    .then(|| self.device_block_reason())
+                    .flatten()
+            })
+    }
+
     pub(crate) fn view_konabess_wizard(&self) -> Element<'_, Message> {
         if self.log_popup_open && (self.konabess.is_in_exec() || self.konabess.target_popup_open) {
             return self.log_popup_view();
@@ -53,12 +63,7 @@ impl App {
 
         let nav: Element<'_, Message> = if konabess_nav_visible(self.konabess.step) {
             let is_confirm = self.konabess.step == KonaBessStep::Confirm;
-            let unsupported = (!ltbox_core::model::capabilities(&self.device.model).konabess)
-                .then(|| tr_args!("model_unsupported", model = self.device.model.as_str()))
-                .or_else(|| {
-                    (self.konabess.step == KonaBessStep::Loader && !self.device_reachable())
-                        .then(|| self.t("err_no_device_connected").to_string())
-                });
+            let unsupported = self.konabess_nav_block_reason();
             let label = if is_confirm {
                 self.t("btn_start")
             } else {
@@ -141,7 +146,7 @@ impl App {
         let import_button = m3_text_button(self.t("konabess_import_button").to_string())
             .on_press(Message::KonaBess(KonaBessMsg::KonaBessSelectImport));
         let mut revert_button = m3_text_button(self.t("konabess_revert_button").to_string());
-        if self.konabess.edited_dirty {
+        if self.konabess.can_revert() {
             revert_button =
                 revert_button.on_press(Message::KonaBess(KonaBessMsg::KonaBessRevertEdits));
         }
@@ -186,13 +191,7 @@ impl App {
             content = content.push(summary_line.wrap().vertical_spacing(6.0));
         }
         if let Some(error) = self.konabess.import_error.as_deref() {
-            content = content.push(
-                text(format!("⚠ {error}"))
-                    .size(11.0)
-                    .style(|theme: &Theme| iced::widget::text::Style {
-                        color: Some(pal_of(theme).error),
-                    }),
-            );
+            content = content.push(dialog_field_error(error));
         } else if let Some(path) = self.konabess.import_path.as_deref() {
             content = content.push(
                 text(tr_args!("konabess_import_loaded", path = path))
@@ -302,8 +301,12 @@ impl App {
             let shape = compact_gpu_shape(candidate.gpu_shape.as_ref(), self);
             let is_likely = self.konabess.is_probable_target(index);
             let likely_note = is_likely.then(|| self.t("konabess_target_likely").to_string());
+            let identity = match msm_id_label(&candidate.msm_id) {
+                Some(msm_id) => format!("#{index} · {model} · {chip} · msm-id {msm_id}"),
+                None => format!("#{index} · {model} · {chip}"),
+            };
             let details = row![
-                text(format!("#{index} · {model} · {chip}"))
+                text(identity)
                     .size(theme::text_size::BODY_MEDIUM)
                     .width(Length::Fill),
             ]
@@ -401,6 +404,31 @@ impl App {
             true,
         ))
     }
+}
+
+/// `qcom,msm-id` as `id/revision` pairs in lowercase hex, so a user can match the
+/// DTB their SoC boots against `/sys/firmware/devicetree/base/qcom,msm-id`
+/// (`xxd` prints the same cells as raw bytes: `0000 02b8 0002 0000`). A cell
+/// count that could also be legacy 3-cell records (3, 6, 9, ...) or is odd is
+/// shown cell by cell rather than grouped wrongly.
+fn msm_id_label(cells: &[u32]) -> Option<String> {
+    if cells.is_empty() {
+        return None;
+    }
+    let (pairs, rest) = cells.as_chunks::<2>();
+    Some(if rest.is_empty() && !cells.len().is_multiple_of(3) {
+        pairs
+            .iter()
+            .map(|[id, revision]| format!("{id:#x}/{revision:#x}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        cells
+            .iter()
+            .map(|cell| format!("{cell:#x}"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
 fn target_label(target: &ltbox_patch::konabess::VendorBootDtbInfo) -> String {
@@ -1856,7 +1884,25 @@ fn localized_issue(
     app: &App,
 ) -> String {
     let detail_key = if !warning {
-        "konabess_error_invalid_cell"
+        if issue
+            .message
+            .contains("cell input is not a parseable u32 value")
+        {
+            "konabess_error_invalid_cell"
+        } else if issue
+            .message
+            .contains("required property must contain exactly one u32 cell")
+        {
+            "konabess_error_missing_required"
+        } else if issue
+            .message
+            .contains("property must contain exactly one u32 cell")
+        {
+            "konabess_error_single_value"
+        } else {
+            // Includes an empty multi-cell property ("at least one u32 cell").
+            "konabess_error_table_structure"
+        }
     } else if issue.message.contains("outside the observed stock range") {
         "konabess_warning_outside_stock"
     } else if issue.message.contains("not strictly descending") {
@@ -2033,11 +2079,33 @@ mod tests {
     }
 
     #[test]
+    fn msm_id_label_shows_id_revision_pairs() {
+        assert_eq!(super::msm_id_label(&[]), None);
+        assert_eq!(
+            super::msm_id_label(&[0x2b8, 0x20000]).as_deref(),
+            Some("0x2b8/0x20000")
+        );
+        assert_eq!(
+            super::msm_id_label(&[0x286, 0x20000, 0x2be, 0x20000]).as_deref(),
+            Some("0x286/0x20000, 0x2be/0x20000")
+        );
+        assert_eq!(
+            super::msm_id_label(&[0x2b8, 0x20000, 0x8]).as_deref(),
+            Some("0x2b8 0x20000 0x8")
+        );
+        assert_eq!(
+            super::msm_id_label(&[1, 2, 3, 4, 5, 6]).as_deref(),
+            Some("0x1 0x2 0x3 0x4 0x5 0x6")
+        );
+    }
+
+    #[test]
     fn target_label_contains_only_the_dtb_index() {
         let target = VendorBootDtbInfo {
             index: 6,
             model: Some("Qualcomm Technologies, Inc. SunP v2 Alt. Thermal Profile SoC".into()),
             chip: Some("sun".into()),
+            msm_id: Vec::new(),
             gpu_shape: None,
             table: None,
         };
@@ -2148,5 +2216,77 @@ mod tests {
             ordered_property_names(&group),
             ["reg", "qcom,gpu-freq", "qcom,acd-level"]
         );
+    }
+
+    #[test]
+    fn loader_block_reason_reports_blocked_adb_states() {
+        let mut app = App::default();
+        app.konabess.step = KonaBessStep::Loader;
+
+        for (conn, expected_key) in [
+            (ConnectionStatus::None, "err_no_device_connected"),
+            (
+                ConnectionStatus::AdbUnauthorized,
+                "start_blocked_adb_unauthorized",
+            ),
+            (
+                ConnectionStatus::AdbServerBlocking,
+                "start_blocked_adb_server",
+            ),
+            (ConnectionStatus::AdbSideload, "start_blocked_adb_sideload"),
+        ] {
+            app.device.connection = conn;
+            assert_eq!(
+                app.konabess_nav_block_reason().as_deref(),
+                Some(app.t(expected_key)),
+                "unexpected block reason for {conn:?}"
+            );
+        }
+
+        app.device.connection = ConnectionStatus::Adb;
+        assert_eq!(app.konabess_nav_block_reason(), None);
+    }
+
+    #[test]
+    fn localized_hard_errors_distinguish_cell_and_structural_causes() {
+        let app = App::default();
+        let cases = [
+            (
+                "group 0 / level 0 / qcom,gpu-freq[0]",
+                "cell input is not a parseable u32 value",
+                "konabess_error_invalid_cell",
+            ),
+            (
+                "group 0 / level 0 / qcom,gpu-freq",
+                "required property must contain exactly one u32 cell",
+                "konabess_error_missing_required",
+            ),
+            (
+                "group 0 / level 0 / qcom,level",
+                "required property must contain exactly one u32 cell",
+                "konabess_error_missing_required",
+            ),
+            (
+                "group 0 / qcom,initial-pwrlevel",
+                "property must contain exactly one u32 cell",
+                "konabess_error_single_value",
+            ),
+            (
+                "group 0",
+                "GPU group must contain at least one level",
+                "konabess_error_table_structure",
+            ),
+        ];
+
+        for (path, message, expected_key) in cases {
+            let issue = GpuTableIssue {
+                path: path.into(),
+                message: message.into(),
+            };
+            assert_eq!(
+                localized_issue(&issue, false, &app),
+                format!("{path}: {}", app.t(expected_key))
+            );
+        }
     }
 }

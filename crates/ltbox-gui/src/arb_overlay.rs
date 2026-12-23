@@ -40,31 +40,28 @@ fn read_efisp_is_empty(path: &std::path::Path) -> Result<bool, String> {
     Ok(efisp_is_empty(&data))
 }
 
-/// Select the vendor_boot region's GBL, defaulting to PRC when no marker exists
-/// (as on TB324ZC). Missing, unreadable and empty images still fail.
+/// Select the vendor_boot region's GBL, defaulting to PRC when a valid image has
+/// no marker (as on TB324ZC). Missing, unreadable or malformed images fail.
 pub(crate) fn efisp_suffix_for_vendor_boot(
     path: &std::path::Path,
     arb: bool,
 ) -> Result<&'static str, String> {
     use ltbox_patch::region::RegionTarget;
     match ltbox_patch::region::detect_product_region(path) {
-        Some(RegionTarget::Prc) => Ok(efisp_asset_suffix(true, arb)),
-        Some(RegionTarget::Row) => Ok(efisp_asset_suffix(false, arb)),
-        None => {
-            if std::fs::read(path).is_ok_and(|data| !data.is_empty()) {
-                Ok(efisp_asset_suffix(true, arb))
-            } else {
-                Err(tr_args!("err_efisp_region_unknown", path = path.display()))
-            }
+        Ok(Some(RegionTarget::Prc)) | Ok(None) => Ok(efisp_asset_suffix(true, arb)),
+        Ok(Some(RegionTarget::Row)) => Ok(efisp_asset_suffix(false, arb)),
+        Err(e) => {
+            tracing::warn!("vendor_boot region unreadable: {e}");
+            Err(tr_args!("err_efisp_region_unknown", path = path.display()))
         }
     }
 }
 
 /// Require positive evidence that this ABL loads efisp.
 pub(crate) fn verify_abl_efisp(path: &std::path::Path, partition: &str) -> Result<(), String> {
-    use ltbox_patch::efisp_load::{EfispLoad, detect};
+    use ltbox_patch::abl::{EfispLoad, detect_efisp};
     let load = std::fs::read(path)
-        .map(|data| detect(&data))
+        .map(|data| detect_efisp(&data))
         .unwrap_or_default();
     match load {
         EfispLoad::Yes => Ok(()),
@@ -222,25 +219,25 @@ pub(crate) fn fetch_efisp_asset(
 }
 
 /// Pinned gbl_root_baldur release used for efisp GBL images.
-pub(crate) const EFISP_GBL_RELEASE_TAG: &str = "6.2.192-mod2";
+pub(crate) const EFISP_GBL_RELEASE_TAG: &str = "6.3.226-mod2";
 
 /// Exact asset names accepted for the pinned efisp release.
 pub(crate) const EFISP_EXPECTED_ASSETS: &[(&str, &str)] = &[
     (
         "generic_superfastboot_prc.efi",
-        "b91db7974da80976bc73add671f4adfb833aea4fd0d9d7604b75cb63415fed84",
+        "5bd7d7401883bde6dff0ca775b82a91769096d07aad877aa2ff2265d906e9ee0",
     ),
     (
         "generic_superfastboot_prc_arb.efi",
-        "00fb9c97b5ab2c7754dc13d0761e7ac753b94ceaf9e2068122c16ade2d80f7c4",
+        "97d110a4be54638687a0b9208df4f2b972bc227126b3901de10c2235036beef0",
     ),
     (
         "generic_superfastboot_row.efi",
-        "e21f6d5ffe29113943092ac4a2a75e4fa03960831cc8855316c784b472999abd",
+        "7d0ae389d4bf17555d3ea85729b1f465341034ab99d78ea562a0567f1e583656",
     ),
     (
         "generic_superfastboot_row_arb.efi",
-        "e67b3778189080f1d14c7b511b7fed3f253e7b13f9b661898b6c9b0293e2383e",
+        "0b743096ee9fef9a7f60657f44b3dfa08a0cf86ee7dcdd7db7c9af2263035992",
     ),
 ];
 
@@ -345,7 +342,7 @@ fn build_testkey_arb_overlays_from_images(
     inst_vbmeta: &std::path::Path,
     chain_descriptors: &[ltbox_patch::avb::ChainPartitionDescriptor],
     rollback_targets: ltbox_patch::rollback::RollbackIndices,
-    slot_suffix: &str,
+    slot: ltbox_device::edl::FlashSlot,
 ) -> std::result::Result<Vec<ArbOverlay>, String> {
     const KEY: &str = "testkey_rsa4096";
     const ALGO: &str = "SHA256_RSA4096";
@@ -355,13 +352,13 @@ fn build_testkey_arb_overlays_from_images(
             .ok_or_else(|| format!("no hardcoded LUN for {label}"))
     };
     let inst_img = |p: &str| fw_dir.join(format!("{p}.img"));
-    // GPT label for a chained partition: target slot for A/B, the unsuffixed
+    // GPT label for a chained partition: the target slot for A/B, the unsuffixed
     // name for a `DO_NOT_USE_AB` chain (AVB verifies the unsuffixed partition).
     let label_of = |c: &ltbox_patch::avb::ChainPartitionDescriptor| -> String {
         if c.do_not_use_ab {
             c.name.clone()
         } else {
-            format!("{}{slot_suffix}", c.name)
+            flash_target_partition(&c.name, slot)
         }
     };
 
@@ -435,8 +432,9 @@ fn build_testkey_arb_overlays_from_images(
         ALGO,
     )
     .map_err(|e| format!("rebuild vbmeta: {e}"))?;
-    let vbmeta_label = format!("vbmeta{slot_suffix}");
-    overlays.push((vbmeta_label.clone(), lun_of(&vbmeta_label)?, out_vbmeta));
+    let label = flash_target_partition("vbmeta", slot);
+    let lun = lun_of(&label)?;
+    overlays.push((label, lun, out_vbmeta));
     live_tr!(
         "ARB",
         "live_arb_tb323_resigned",
@@ -447,15 +445,10 @@ fn build_testkey_arb_overlays_from_images(
     Ok(overlays)
 }
 
-/// Supply measured floors or an explicitly known active slot.
-pub(crate) enum DeviceFloors<'a> {
-    Known(u64, u64),
-    ReadActiveSlot(&'a str),
-}
-
 /// Testkey re-sign overlays for an AVB flash (anti-rollback downgrade, Lenovo-key
-/// firmware on a testkey device, cross-region install). The device-committed boot +
-/// vbmeta_system indices come from `device_floors`.
+/// firmware on a testkey device, cross-region install). `device_floors` is the
+/// device-committed `(boot, vbmeta_system)` rollback floor chosen by the caller's single
+/// floor rule; this function reads nothing from the device.
 ///
 /// Layout-aware: it re-signs exactly the partitions the (base) vbmeta chains, each
 /// needing a matching `<part>.img`, so packages without recovery or with a different
@@ -470,64 +463,6 @@ pub(crate) enum DeviceFloors<'a> {
 /// `force_resign` re-signs even without a downgrade (Lenovo-key firmware on a testkey
 /// device). Returns `(overlays, need)`; `need` is true when an automatic downgrade or a
 /// manual index change requires the `_arb` (testkey-root) GBL.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_testkey_arb_overlays_for_slot(
-    session: &mut ltbox_device::edl::EdlSession,
-    fw_dir: &std::path::Path,
-    work_dir: &std::path::Path,
-    device_floors: DeviceFloors<'_>,
-    manual_targets: Option<ltbox_patch::rollback::RollbackIndices>,
-    force_resign: bool,
-    vbmeta_base: Option<&std::path::Path>,
-    slot_suffix: &str,
-) -> std::result::Result<(Vec<ArbOverlay>, bool), String> {
-    let lun_of = |label: &str| -> std::result::Result<u8, String> {
-        ltbox_core::partition_lun::lun_for_partition(label)
-            .ok_or_else(|| format!("no hardcoded LUN for {label}"))
-    };
-    let idx_of = |path: &std::path::Path| -> std::result::Result<u64, String> {
-        Ok(ltbox_patch::avb::extract_image_avb_info(path)
-            .map_err(|e| format!("AVB inspect {}: {e}", path.display()))?
-            .rollback_index)
-    };
-
-    // Device-committed per-location indices (boot + vbmeta_system), used as fixed floors
-    // by `build_testkey_arb_overlays_for_floors_and_slot`. `DeviceFloors::Known` carries values the
-    // caller already read; otherwise read the ACTIVE slot (a first-time user may be on `_b`).
-    let (dev_boot_idx, dev_vbs_idx) = match device_floors {
-        DeviceFloors::Known(boot, vbs) => (boot, vbs),
-        DeviceFloors::ReadActiveSlot(slot) => {
-            let dev_boot = format!("boot{}", active_slot_suffix(Some(slot)));
-            let dev_vbs = format!("vbmeta_system{}", active_slot_suffix(Some(slot)));
-            let dev_boot_img = work_dir.join(format!("dev_{dev_boot}.img"));
-            let dev_vbs_img = work_dir.join(format!("dev_{dev_vbs}.img"));
-            session
-                .dump_partition(&dev_boot, &dev_boot_img, 0, lun_of(&dev_boot)?)
-                .map_err(|e| format!("dump device {dev_boot}: {e}"))?;
-            session
-                .dump_partition(&dev_vbs, &dev_vbs_img, 0, lun_of(&dev_vbs)?)
-                .map_err(|e| format!("dump device {dev_vbs}: {e}"))?;
-            let b = idx_of(&dev_boot_img)?;
-            let v = idx_of(&dev_vbs_img)?;
-            let _ = std::fs::remove_file(&dev_boot_img);
-            let _ = std::fs::remove_file(&dev_vbs_img);
-            (b, v)
-        }
-    };
-
-    build_testkey_arb_overlays_for_floors_and_slot(
-        fw_dir,
-        work_dir,
-        (dev_boot_idx, dev_vbs_idx),
-        manual_targets,
-        force_resign,
-        vbmeta_base,
-        slot_suffix,
-    )
-}
-
-/// Pure image-staging entry point for unit tests targeting slot `_a`.
-#[cfg(test)]
 pub(crate) fn build_testkey_arb_overlays_for_floors(
     fw_dir: &std::path::Path,
     work_dir: &std::path::Path,
@@ -535,27 +470,7 @@ pub(crate) fn build_testkey_arb_overlays_for_floors(
     manual_targets: Option<ltbox_patch::rollback::RollbackIndices>,
     force_resign: bool,
     vbmeta_base: Option<&std::path::Path>,
-) -> std::result::Result<(Vec<ArbOverlay>, bool), String> {
-    build_testkey_arb_overlays_for_floors_and_slot(
-        fw_dir,
-        work_dir,
-        device_floors,
-        manual_targets,
-        force_resign,
-        vbmeta_base,
-        "_a",
-    )
-}
-
-/// Pure image-staging entry point shared by the transport wrapper and fixtures.
-pub(crate) fn build_testkey_arb_overlays_for_floors_and_slot(
-    fw_dir: &std::path::Path,
-    work_dir: &std::path::Path,
-    device_floors: (u64, u64),
-    manual_targets: Option<ltbox_patch::rollback::RollbackIndices>,
-    force_resign: bool,
-    vbmeta_base: Option<&std::path::Path>,
-    slot_suffix: &str,
+    slot: ltbox_device::edl::FlashSlot,
 ) -> std::result::Result<(Vec<ArbOverlay>, bool), String> {
     let idx_of = |path: &std::path::Path| -> std::result::Result<u64, String> {
         Ok(ltbox_patch::avb::extract_image_avb_info(path)
@@ -637,7 +552,7 @@ pub(crate) fn build_testkey_arb_overlays_for_floors_and_slot(
         &inst_vbmeta,
         &chain_descriptors,
         rollback_targets,
-        slot_suffix,
+        slot,
     )?;
     Ok((overlays, need))
 }
@@ -672,25 +587,55 @@ mod provisioning_tests {
         for arb in [false, true] {
             assert!(efisp_suffix_for_vendor_boot(&path, arb).is_err());
         }
+        // Bytes that are not a vendor_boot are an error, never a PRC default.
         for data in [b"no region marker".as_slice(), b"product_region\0model\0"] {
             std::fs::write(&path, data).unwrap();
-            assert_eq!(
-                efisp_suffix_for_vendor_boot(&path, false).unwrap(),
-                "_prc.efi"
-            );
-            assert_eq!(
-                efisp_suffix_for_vendor_boot(&path, true).unwrap(),
-                "_prc_arb.efi"
-            );
+            for arb in [false, true] {
+                assert!(efisp_suffix_for_vendor_boot(&path, arb).is_err());
+            }
         }
         // Minimal product_region FDT property layout accepted by the detector.
         for (region, stock, arb) in [
             (b"PRC\0", "_prc.efi", "_prc_arb.efi"),
             (b"ROW\0", "_row.efi", "_row_arb.efi"),
         ] {
-            let mut data = b"product_region\0\0".to_vec();
-            data.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0x26, 0xb7]);
-            data.extend_from_slice(region);
+            let mut data = vec![0; 8192];
+            data[..8].copy_from_slice(b"VNDRBOOT");
+            for (offset, value) in [(8, 4u32), (12, 4096), (2096, 2128), (2100, 125)] {
+                data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            let mut tree = Vec::new();
+            for word in [
+                0xd00dfeedu32,
+                125,
+                56,
+                112,
+                40,
+                17,
+                16,
+                0,
+                13,
+                56,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                1,
+            ] {
+                tree.extend(word.to_be_bytes());
+            }
+            tree.extend(b"product_region\0\0");
+            for word in [3u32, 4, 0] {
+                tree.extend(word.to_be_bytes());
+            }
+            tree.extend(region);
+            for word in [2u32, 2, 9] {
+                tree.extend(word.to_be_bytes());
+            }
+            tree.extend(b"build_region\0");
+            data[4096..4096 + tree.len()].copy_from_slice(&tree);
             std::fs::write(&path, data).unwrap();
             assert_eq!(efisp_suffix_for_vendor_boot(&path, false).unwrap(), stock);
             assert_eq!(efisp_suffix_for_vendor_boot(&path, true).unwrap(), arb);

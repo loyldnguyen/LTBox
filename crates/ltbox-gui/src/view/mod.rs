@@ -1,5 +1,6 @@
 //! View tree, extracted from `main.rs` into per-domain `impl App` blocks.
 
+mod abl_analysis;
 mod about;
 mod adb_tools;
 mod advanced;

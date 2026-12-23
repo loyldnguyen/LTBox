@@ -11,7 +11,7 @@ exclude = ["vendor/qdl"]
 resolver = "2"
 
 [workspace.package]
-version = "3.3.8"
+version = "3.4.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 
@@ -44,15 +44,20 @@ ureq = { version = "3", features = ["json"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Release self-update archives use gzip-compressed tarballs on Linux/macOS.
 flate2 = "1"
-# Strict base64 decoding (KonaBess export URIs).
+# Base64 decoding: strict for KonaBess export URIs, lenient for `obf` constants.
 base64 = "0.23"
+# Lowercase hex for digests. Already built through the RustCrypto stack.
+base16ct = { version = "1", features = ["alloc"] }
+# Substring search in kernel and bootloader images. Already built through
+# serde_json and roxmltree.
+memchr = "2"
 tar = { version = "0.4", default-features = false }
 # Zstd (decompress ported-ROM `*.img.zst` payloads, e.g. `super.img.zst`).
 # Already linked transitively via kptools, so this adds no new C build surface.
 zstd = "0.14"
 # LZMA-alone decoding for compressed ABL LinuxLoader images. This is already
 # present transitively through kptools/magiskboot.
-lzma-rust2 = "0.25"
+lzma-rust2 = "0.26"
 
 # UTF-8-guaranteed paths. `camino::Utf8PathBuf` is a drop-in `PathBuf`
 # replacement that rejects non-UTF-8 byte sequences at construction time,
@@ -90,7 +95,7 @@ adb_client = { version = "4", features = ["usb"] }
 # `to_pkcs8_pem` to write the LTBox-owned `adbkey` to disk on first
 # launch (avoids re-triggering the on-device "Allow USB debugging?"
 # prompt every run).
-rsa = "0.9"
+rsa = "0.10"
 # Same libusb binding `adb_client` uses. Direct dependency so ADB can open the
 # `rusb::Device` whose iSerial equals the chosen target (MD-06).
 rusb = "0.9"
@@ -109,15 +114,15 @@ dark-light = "3"
 sys-locale = "0.3"
 semver = "1"
 open = "5"
-windows-sys = { version = "0.61", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }
+windows-sys = { version = "0.101", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_System_Console", "Win32_System_Diagnostics_Debug", "Win32_System_Threading"] }
 winresource = "0.1"
 tokio = { version = "1", features = ["rt"] }
 gptman = "3"
 
 # External tool crates (git dependencies)
-avbtool-rs = { git = "https://github.com/miner7222/avbtool-rs", tag = "v0.2.0" }
+avbtool-rs = { git = "https://github.com/miner7222/avbtool-rs", tag = "v0.3.0" }
 magiskboot = { git = "https://github.com/miner7222/magiskboot-rs", tag = "v0.1.4" }
-kptools = { git = "https://github.com/miner7222/kptools-rs", tag = "v0.2.1+kp0.13.9" }
+kptools = { git = "https://github.com/miner7222/kptools-rs", tag = "v0.3.0+kp0.14.0" }
 # Vendored under vendor/qdl — qualcomm/qdlrs + some local fixes.
 # See vendor/qdl/VENDORING.md.
 qdl = { path = "vendor/qdl", features = ["serial", "usb"] }

@@ -89,6 +89,9 @@ fn send_firehose_erase(
     lun: u8,
     start_sector: &str,
 ) -> std::result::Result<(), String> {
+    // Nothing but decimal digits or `NUM_DISK_SECTORS-N[.]` may reach the XML.
+    let start_sector = start_sector.trim();
+    rawprogram::parse_start_sector(start_sector, "erase").map_err(|e| e.to_string())?;
     let sector_size = dev.fh_cfg.storage_sector_size;
     // Same shape xmltree emits in qdl's `firehose_xml_setup`. Firehose is
     // lenient about whitespace but strict about attribute names.
@@ -228,6 +231,32 @@ fn begin_partition_progress(partition: &str, total: u64, register: bool) {
     snapshot.begin_partition(partition, total);
 }
 
+/// Android sparse image magic. Such a file must be expanded before it is
+/// written; flashed as raw data it corrupts the target.
+pub(crate) const SPARSE_MAGIC: [u8; 4] = 0xed26_ff3a_u32.to_le_bytes();
+
+/// Refuse an Android sparse image before any write. Reads the first bytes
+/// through the handle that will be written and rewinds it.
+pub(crate) fn refuse_sparse_image(
+    file: &mut std::fs::File,
+    file_len: u64,
+    target: &str,
+    image: &Path,
+) -> Result<()> {
+    use std::io::Read;
+    let mut header = [0u8; 4];
+    let len = file_len.min(header.len() as u64) as usize;
+    file.read_exact(&mut header[..len])?;
+    file.seek(SeekFrom::Start(0))?;
+    if header == SPARSE_MAGIC {
+        return Err(EdlError::Session(format!(
+            "Flash {target}: {} is an Android sparse image; sparse expansion is not supported",
+            image.display()
+        )));
+    }
+    Ok(())
+}
+
 fn padded_transfer_bytes(num_sectors: usize, sector_size: usize) -> Result<u64> {
     let bytes = num_sectors
         .checked_mul(sector_size)
@@ -285,6 +314,10 @@ pub enum EdlError {
     PartitionNotFound(String),
     #[error("Partition {0} resolves to multiple LUNs (ambiguous; cannot target one)")]
     AmbiguousPartitionLun(String),
+    #[error(
+        "Partition {name} appears more than once in the GPT of LUN {lun} (ambiguous; cannot target one)"
+    )]
+    DuplicatePartition { name: String, lun: u8 },
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -1120,8 +1153,11 @@ impl EdlSession {
             .map_err(|e| EdlError::Session(format!("Firehose read failed: {e}")))?;
         qdl::firehose_configure(&mut dev, false)
             .map_err(|e| EdlError::Session(format!("Firehose configure failed: {e}")))?;
-        qdl::firehose_read(&mut dev, qdl::parsers::firehose_parser_configure_response)
+        let status = qdl::firehose_read(&mut dev, qdl::parsers::firehose_parser_configure_response)
             .map_err(|e| EdlError::Session(format!("Firehose config response failed: {e}")))?;
+        if status != qdl::types::FirehoseStatus::Ack {
+            return Err(EdlError::Session("Firehose configure was NAKed".into()));
+        }
         live_tr!("EDL", "log_edl_firehose_configured");
 
         Ok(Self {
@@ -1254,16 +1290,62 @@ impl EdlSession {
         }
     }
 
+    /// Read both boot entries from one GPT snapshot. Never infer activity
+    /// from priority or boot success when the ACTIVE bits disagree with A/B exclusivity.
+    pub fn active_slot_suffix(&mut self) -> Result<Option<&'static str>> {
+        let lun = ltbox_core::partition_lun::lun_for_partition("boot").ok_or_else(|| {
+            EdlError::Session(ltbox_core::tr_args!(
+                "err_no_hardcoded_lun",
+                partition = "boot"
+            ))
+        })?;
+        let gpt = self.read_gpt_for_lun(0, lun)?;
+        let entries: Vec<_> = gpt
+            .iter()
+            .map(|(_, p)| (p.partition_name.as_str(), p.starting_lba, p.ending_lba))
+            .collect();
+        let attributes = |name: &str| -> Result<u64> {
+            Self::unique_partition_span(&entries, name, lun)?;
+            gpt.iter()
+                .find(|(_, p)| p.partition_name.as_str() == name)
+                .map(|(_, p)| p.attribute_bits)
+                .ok_or_else(|| EdlError::PartitionNotFound(name.into()))
+        };
+        Ok(boot_slot_from_attributes(
+            attributes("boot_a")?,
+            attributes("boot_b")?,
+        ))
+    }
+
     /// GPT lookup by partition name.
     fn find_partition(&mut self, part_name: &str, slot: u8, lun: u8) -> Result<(u64, u64)> {
         let gpt = self.read_gpt_for_lun(slot, lun)?;
-
-        let part = gpt
+        let entries: Vec<(&str, u64, u64)> = gpt
             .iter()
-            .find(|(_, p)| p.partition_name.as_str() == part_name)
-            .ok_or_else(|| EdlError::PartitionNotFound(part_name.to_string()))?
-            .1;
-        Ok((part.starting_lba, part.ending_lba))
+            .map(|(_, p)| (p.partition_name.as_str(), p.starting_lba, p.ending_lba))
+            .collect();
+        Self::unique_partition_span(&entries, part_name, lun)
+    }
+
+    /// Exactly one entry named `part_name` among a LUN's GPT entries
+    /// (name, start LBA, end LBA): none is `PartitionNotFound`, several is
+    /// `DuplicatePartition`, never a first hit.
+    fn unique_partition_span(
+        entries: &[(&str, u64, u64)],
+        part_name: &str,
+        lun: u8,
+    ) -> Result<(u64, u64)> {
+        let mut matches = entries.iter().filter(|(name, _, _)| *name == part_name);
+        let &(_, start, end) = matches
+            .next()
+            .ok_or_else(|| EdlError::PartitionNotFound(part_name.to_string()))?;
+        if matches.next().is_some() {
+            return Err(EdlError::DuplicatePartition {
+                name: part_name.to_string(),
+                lun,
+            });
+        }
+        Ok((start, end))
     }
 
     /// Revalidate all selected geometry before any transfer in this session.
@@ -1383,6 +1465,7 @@ impl EdlSession {
         start_sector: &str,
         partition_sectors: u64,
     ) -> Result<()> {
+        rawprogram::parse_start_sector(start_sector, part_name)?;
         let mut file = std::fs::File::open(image)?;
         let metadata = file.metadata()?;
         let file_len = metadata.len();
@@ -1392,6 +1475,7 @@ impl EdlSession {
                 "Flash requires a nonempty regular image and nonzero sector size".into(),
             ));
         }
+        refuse_sparse_image(&mut file, file_len, part_name, image)?;
         let image_sectors = file_len.div_ceil(sector_size);
         // An oversized image would spill into the next partition and brick
         // the device. `partition_sectors` comes from the caller's prior scan.
@@ -1415,9 +1499,10 @@ impl EdlSession {
             padded_transfer_bytes(num_sectors, self.dev.fh_config().storage_sector_size)?;
         begin_partition_progress(part_name, transfer_bytes, true);
         let mut last_percent = None;
-        qdl::firehose_program_storage_with_progress(
+        qdl::firehose_program_storage_planned(
             &mut self.dev,
             &mut file,
+            Some(file_len),
             part_name,
             num_sectors,
             0,
@@ -1426,21 +1511,24 @@ impl EdlSession {
             |completed, total| {
                 update_flash_progress(&mut last_percent, part_name, completed, total)
             },
+            || {},
         )
-        .map_err(|e| EdlError::Session(format!("Partition write failed: {e}")))?;
+        .map_err(|e| EdlError::Session(format!("Partition write failed: {e:#}")))?;
         live_tr!("EDL", "log_edl_flashed", part = part_name);
         Ok(())
     }
 
-    /// Total sector count of a physical LUN: the primary GPT header's
-    /// `backup_lba + 1`, since the backup header is the disk's last sector.
-    pub fn physical_lun_sector_count(&mut self, lun: u8) -> Result<u64> {
+    /// Read sector 0 of `lun`. A failure here is a transport or Firehose
+    /// error (NAK, timeout, disconnect), never a statement about the disk.
+    fn probe_lun_header_sector(&mut self, lun: u8) -> Result<Cursor<Vec<u8>>> {
         let mut buf = Cursor::new(Vec::<u8>::new());
         qdl::firehose_read_storage(&mut self.dev, &mut buf, 1, 0, lun, 1)
             .map_err(|e| EdlError::Session(format!("GPT probe failed: {e}")))?;
         buf.rewind()?;
-        let header = gptman::GPTHeader::read_from(&mut buf)
-            .map_err(|e| EdlError::Session(format!("GPT header parse failed: {e}")))?;
+        Ok(buf)
+    }
+
+    fn lun_total_from_header(lun: u8, header: &gptman::GPTHeader) -> Result<u64> {
         let total = header.backup_lba.checked_add(1).ok_or_else(|| {
             EdlError::Session(format!(
                 "GPT backup_lba {} overflows when computing LUN sector count",
@@ -1449,6 +1537,28 @@ impl EdlSession {
         })?;
         live_tr!("EDL", "log_edl_lun_total_sectors", lun = lun, total = total);
         Ok(total)
+    }
+
+    /// Total sector count of a physical LUN: the primary GPT header's
+    /// `backup_lba + 1`, since the backup header is the disk's last sector.
+    pub fn physical_lun_sector_count(&mut self, lun: u8) -> Result<u64> {
+        let mut buf = self.probe_lun_header_sector(lun)?;
+        let header = gptman::GPTHeader::read_from(&mut buf)
+            .map_err(|e| EdlError::Session(format!("GPT header parse failed: {e}")))?;
+        Self::lun_total_from_header(lun, &header)
+    }
+
+    /// Like [`Self::physical_lun_sector_count`] for the rawprogram bounds
+    /// guard: a failed Firehose read is an error (the guard must not be
+    /// skipped because the device did not answer), while sector 0 arriving
+    /// without a parseable GPT header (blank or corrupted disk, the case EDL
+    /// recovery exists for) is `Ok(None)`.
+    fn physical_lun_sector_count_for_guard(&mut self, lun: u8) -> Result<Option<u64>> {
+        let mut buf = self.probe_lun_header_sector(lun)?;
+        match gptman::GPTHeader::read_from(&mut buf) {
+            Ok(header) => Self::lun_total_from_header(lun, &header).map(Some),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Raw whole-LUN dump to `output`, sized by
@@ -1473,6 +1583,36 @@ impl EdlSession {
         Ok(())
     }
 
+    /// Check every `(lun, image)` pair of a multi-LUN physical flash before the
+    /// first write: each image is a nonempty regular file and fits the capacity
+    /// queried from its LUN. [`Self::flash_physical_storage`] repeats the
+    /// per-LUN checks.
+    pub fn preflight_physical_flash(&mut self, images: &[(u8, &Path)]) -> Result<()> {
+        let sector_size = self.dev.fh_config().storage_sector_size as u64;
+        if sector_size == 0 {
+            return Err(EdlError::Session(
+                "Flash requires a nonempty regular image and nonzero sector size".into(),
+            ));
+        }
+        let mut sectors = Vec::with_capacity(images.len());
+        let mut capacities = std::collections::BTreeMap::new();
+        for &(lun, image) in images {
+            let mut file = std::fs::File::open(image)?;
+            let metadata = file.metadata()?;
+            if !metadata.is_file() || metadata.len() == 0 {
+                return Err(EdlError::Session(format!(
+                    "Flash LUN {lun}: image must be a nonempty regular file"
+                )));
+            }
+            refuse_sparse_image(&mut file, metadata.len(), &format!("LUN {lun}"), image)?;
+            sectors.push((lun, metadata.len().div_ceil(sector_size)));
+            if let std::collections::btree_map::Entry::Vacant(slot) = capacities.entry(lun) {
+                slot.insert(self.physical_lun_sector_count(lun)?);
+            }
+        }
+        ensure_images_fit_physical_luns(&sectors, &capacities)
+    }
+
     /// Whole-LUN raw flash from sector 0, like qdlrs `OverwriteStorage`.
     /// Refuses an image larger than the LUN's capacity.
     pub fn flash_physical_storage(&mut self, lun: u8, image: &Path) -> Result<()> {
@@ -1485,6 +1625,7 @@ impl EdlSession {
                 "Flash requires a nonempty regular image and nonzero sector size".into(),
             ));
         }
+        refuse_sparse_image(&mut file, file_len, &format!("LUN {lun}"), image)?;
         let image_sectors = file_len.div_ceil(sector_size);
         // An oversized image would spill past the last LBA (some Firehose
         // implementations wrap or corrupt adjacent storage).
@@ -1508,15 +1649,17 @@ impl EdlSession {
         let label = format!("LUN {lun}");
         begin_partition_progress(&label, transfer_bytes, true);
         let mut last_percent = None;
-        qdl::firehose_program_storage_with_progress(
+        qdl::firehose_program_storage_planned(
             &mut self.dev,
             &mut file,
+            Some(file_len),
             &label,
             num_sectors,
             0,
             lun,
             "0",
             |completed, total| update_flash_progress(&mut last_percent, &label, completed, total),
+            || {},
         )
         .map_err(|e| EdlError::Session(format!("Physical LUN write failed: {e}")))?;
         live_tr!("EDL", "log_edl_flashed_lun", lun = lun);
@@ -1524,7 +1667,8 @@ impl EdlSession {
     }
 
     /// Erase a sector range (`efisp` is zero-filled instead). `start_sector`
-    /// is passed to Firehose as a string so negative offsets (e.g. "-1") stay valid.
+    /// is passed to Firehose as a string; only decimal digits or
+    /// `NUM_DISK_SECTORS-N[.]` are accepted.
     pub fn erase_partition_at(
         &mut self,
         part_name: &str,
@@ -1543,6 +1687,7 @@ impl EdlSession {
         num_sectors: usize,
         mut start: impl FnMut(),
     ) -> Result<()> {
+        rawprogram::parse_start_sector(start_sector, part_name)?;
         live_tr!(
             "EDL",
             "log_edl_erase_part_cmd",
@@ -1577,9 +1722,10 @@ impl EdlSession {
                 lun = lun,
                 start = start_sector
             );
-            qdl::firehose_program_storage_with_callbacks(
+            qdl::firehose_program_storage_planned(
                 &mut self.dev,
                 &mut zeros,
+                Some(bytes),
                 part_name,
                 num_sectors,
                 0,
@@ -1653,6 +1799,7 @@ impl EdlSession {
                 "Flash requires a nonempty regular image and nonzero sector size".into(),
             ));
         }
+        refuse_sparse_image(&mut file, file_len, part_name, image)?;
         let num_sectors = usize::try_from(file_len.div_ceil(sector_size))
             .map_err(|_| EdlError::Session("Image sector count exceeds usize".into()))?;
         // An oversized image would spill into the next partition and brick
@@ -1676,9 +1823,10 @@ impl EdlSession {
             padded_transfer_bytes(num_sectors, self.dev.fh_config().storage_sector_size)?;
         begin_partition_progress(part_name, transfer_bytes, true);
         let mut last_percent = None;
-        qdl::firehose_program_storage_with_progress(
+        qdl::firehose_program_storage_planned(
             &mut self.dev,
             &mut file,
+            Some(file_len),
             part_name,
             num_sectors,
             slot,
@@ -1687,8 +1835,9 @@ impl EdlSession {
             |completed, total| {
                 update_flash_progress(&mut last_percent, part_name, completed, total)
             },
+            || {},
         )
-        .map_err(|e| EdlError::Session(format!("Partition write failed: {e}")))?;
+        .map_err(|e| EdlError::Session(format!("Partition write failed: {e:#}")))?;
         live_tr!("EDL", "log_edl_flashed", part = part_name);
         Ok(())
     }
@@ -1748,6 +1897,12 @@ impl EdlSession {
 
 impl Drop for EdlSession {
     fn drop(&mut self) {
+        if self.dev.fh_config().raw_mode_pending || self.dev.fh_config().raw_mode_broken {
+            ltbox_core::live_debug!(
+                "[EDL] Firehose raw transfer out of sync. Manually power cycle the device before retrying."
+            );
+            return;
+        }
         if self.exited {
             return;
         }
@@ -1776,10 +1931,108 @@ fn ensure_image_fits_physical_lun(
     Ok(())
 }
 
+/// Check every `(lun, image_sectors)` against the LUN capacities queried from
+/// the device, before any LUN is written. A LUN missing from `capacities` is an
+/// error, never skipped.
+pub fn ensure_images_fit_physical_luns(
+    images: &[(u8, u64)],
+    capacities: &std::collections::BTreeMap<u8, u64>,
+) -> Result<()> {
+    for &(lun, image_sectors) in images {
+        let capacity = capacities.get(&lun).ok_or_else(|| {
+            EdlError::Session(format!("Flash LUN {lun}: LUN capacity was not queried"))
+        })?;
+        ensure_image_fits_physical_lun(image_sectors, *capacity, lun)?;
+    }
+    Ok(())
+}
+
+// Qualcomm A/B GPT attributes (PART_ATT_* masks):
+// https://github.com/bkerler/edl/blob/master/edlclient/Library/gpt.py
+const ACTIVE: u64 = 1 << 50;
+
+fn boot_slot_from_attributes(a: u64, b: u64) -> Option<&'static str> {
+    match (a & ACTIVE != 0, b & ACTIVE != 0) {
+        (true, false) => Some("_a"),
+        (false, true) => Some("_b"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
+
+    #[test]
+    fn sparse_images_are_refused_and_other_handles_rewound() {
+        use std::io::{Read, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let cases: [(&str, Vec<u8>, bool); 3] = [
+            (
+                "sparse.img",
+                [SPARSE_MAGIC.as_slice(), &[0; 28]].concat(),
+                false,
+            ),
+            ("raw.img", b"raw image bytes".to_vec(), true),
+            ("short.img", SPARSE_MAGIC[..2].to_vec(), true),
+        ];
+        for (name, bytes, accepted) in cases {
+            let path = dir.path().join(name);
+            std::fs::File::create(&path)
+                .unwrap()
+                .write_all(&bytes)
+                .unwrap();
+            let mut file = std::fs::File::open(&path).unwrap();
+            let result = refuse_sparse_image(&mut file, bytes.len() as u64, "part", &path);
+            assert_eq!(result.is_ok(), accepted, "{name}");
+            if accepted {
+                let mut back = Vec::new();
+                file.read_to_end(&mut back).unwrap();
+                assert_eq!(back, bytes, "{name} must be read from the start");
+            }
+        }
+    }
+
+    #[test]
+    fn only_one_active_boot_entry_identifies_the_slot() {
+        // Remaining Qualcomm A/B fields in the layout cited above.
+        const PRIORITY: u64 = 0b11 << 48;
+        const RETRY: u64 = 0b111 << 51;
+        const SUCCESSFUL: u64 = 1 << 54;
+        const UNBOOTABLE: u64 = 1 << 55;
+        let other = PRIORITY | RETRY | SUCCESSFUL | UNBOOTABLE;
+        assert_eq!(boot_slot_from_attributes(ACTIVE, other), Some("_a"));
+        assert_eq!(boot_slot_from_attributes(other, ACTIVE | other), Some("_b"));
+        assert_eq!(boot_slot_from_attributes(other, 0), None);
+        assert_eq!(boot_slot_from_attributes(ACTIVE, ACTIVE | other), None);
+    }
+
+    #[test]
+    fn unique_partition_span_rejects_duplicate_names_in_one_lun() {
+        let entries = [("boot_a", 10, 19), ("vbmeta_a", 20, 29), ("boot_a", 40, 49)];
+        assert!(matches!(
+            EdlSession::unique_partition_span(&entries, "boot_a", 3),
+            Err(EdlError::DuplicatePartition { ref name, lun: 3 }) if name == "boot_a"
+        ));
+        assert_eq!(
+            EdlSession::unique_partition_span(&entries, "vbmeta_a", 3).unwrap(),
+            (20, 29)
+        );
+        assert!(matches!(
+            EdlSession::unique_partition_span(&entries, "missing", 3),
+            Err(EdlError::PartitionNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn ensure_images_fit_physical_luns_checks_every_lun() {
+        let caps = std::collections::BTreeMap::from([(0u8, 100u64), (1, 50)]);
+        assert!(ensure_images_fit_physical_luns(&[(0, 100), (1, 50)], &caps).is_ok());
+        let err = ensure_images_fit_physical_luns(&[(0, 10), (1, 51)], &caps).unwrap_err();
+        assert!(err.to_string().contains("LUN 1"), "{err}");
+        assert!(ensure_images_fit_physical_luns(&[(2, 1)], &caps).is_err());
+    }
 
     #[test]
     fn flash_percent_clamps_and_avoids_overflow() {

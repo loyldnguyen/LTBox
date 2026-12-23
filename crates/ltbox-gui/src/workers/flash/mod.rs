@@ -4,11 +4,12 @@
 
 use crate::{
     ConnectionStatus, CountryPatchProgress, FirmwareIdentity, LiveLabels, PhaseReporter,
-    WorkflowConfig, build_testkey_arb_overlays_for_slot, efisp_suffix_for_vendor_boot,
-    fetch_efisp_asset, find_firmware_loader, fingerprint_token_match, is_rollback_protected_model,
-    open_edl_session, transition_to_edl,
+    WorkflowConfig, build_testkey_arb_overlays_for_floors, efisp_suffix_for_vendor_boot,
+    fetch_efisp_asset, find_firmware_loader, fingerprint_token_match, flash_target_partition,
+    is_rollback_protected_model, open_edl_session, transition_to_edl,
 };
 use ltbox_core::{live, live_debug_tr, live_tr, tr_args};
+use ltbox_device::controller::Slot;
 
 fn require_firmware_loader(
     loader: Option<std::path::PathBuf>,
@@ -20,7 +21,7 @@ fn should_reboot_fastboot_to_system_after_pre_edl_abort(started_in_fastboot: boo
     !started_in_fastboot
 }
 
-fn reboot_fastboot_to_system_after_pre_edl_abort(started_in_fastboot: bool) {
+pub(crate) fn reboot_fastboot_to_system_after_pre_edl_abort(started_in_fastboot: bool) {
     if !should_reboot_fastboot_to_system_after_pre_edl_abort(started_in_fastboot) {
         return;
     }
@@ -86,15 +87,19 @@ fn effective_flash_rollback_mode(
     }
 }
 
-/// Never lose a known stored floor when also reading fallback image indices.
-fn manual_device_floors(
+/// The one device rollback floor rule, shared by every flash path.
+///
+/// A classified Fastboot stored floor, when present, is the floor for both locations; image
+/// indices read from the device are not combined with it. Otherwise the floor is the device-image
+/// floor (`edl`: the per-location maximum over both slots). With neither, `None`: the caller reads
+/// the device images itself, or has no floor on an unprotected model.
+fn device_rollback_floors(
     edl: Option<(u64, u64)>,
     fastboot: Option<ltbox_patch::rollback::FastbootRollbackFloors>,
 ) -> Option<ltbox_patch::rollback::RollbackIndices> {
-    let stored = fastboot.map(|f| (f.boot_index, f.vbmeta_system_index));
-    let (boot, vbmeta_system) = match (edl, stored) {
-        (Some((b, v)), Some((sb, sv))) => (b.max(sb), v.max(sv)),
-        (Some(floors), None) | (None, Some(floors)) => floors,
+    let (boot, vbmeta_system) = match (fastboot, edl) {
+        (Some(f), _) => (f.boot_index, f.vbmeta_system_index),
+        (None, Some(floors)) => floors,
         (None, None) => return None,
     };
     Some(ltbox_patch::rollback::RollbackIndices {
@@ -183,7 +188,7 @@ struct EdlStartProbe {
     /// when no supported SKU token matched.
     model_token: String,
     /// Component-wise device rollback floors `(boot, vbmeta_system)` (the MAX of each location
-    /// across both slots), or `None` for a model without rollback protection (TB322FC, TB324ZC).
+    /// across both slots), or `None` for a model without rollback protection (TB322FC).
     rollback_floors: Option<(u64, u64)>,
 }
 
@@ -296,7 +301,7 @@ fn read_edl_start_device(
         live_tr!("Flash", "live_rescue_model_check_ok");
     }
 
-    // Models without rollback protection (TB322FC, TB324ZC) have no index to read.
+    // Models without rollback protection (TB322FC) have no index to read.
     if !capabilities(&model_token).rollback.is_protected() {
         return Ok(EdlStartProbe {
             model_token,
@@ -400,22 +405,17 @@ struct DeviceVbmeta {
 
 /// A failed OTA can leave newer, readable images on an unbootable slot.
 /// Even a single valid vbmeta does not prove which ABL the device used.
-fn confirmed_abl_slot(slot: Option<&str>) -> Result<&'static str, String> {
-    match slot {
-        Some("_a") => Ok("_a"),
-        Some("_b") => Ok("_b"),
-        _ => Err(ltbox_core::i18n::tr("err_flash_abl_slot_unknown")),
-    }
+fn confirmed_abl_slot(slot: Option<Slot>) -> Result<Slot, String> {
+    slot.ok_or_else(|| ltbox_core::i18n::tr("err_flash_abl_slot_unknown"))
 }
 
 fn device_key_class(
-    known_active: Option<&str>,
+    known_active: Option<Slot>,
     classes: [Option<ltbox_patch::key_map::KeyClass>; 2],
 ) -> Result<ltbox_patch::key_map::KeyClass, String> {
-    if known_active.is_some() {
-        let slot = confirmed_abl_slot(known_active)?;
-        return classes[usize::from(slot == "_b")]
-            .ok_or_else(|| format!("device vbmeta_system{slot} AVB unreadable"));
+    if let Some(slot) = known_active {
+        return classes[usize::from(slot == Slot::B)]
+            .ok_or_else(|| format!("device vbmeta_system{} AVB unreadable", slot.suffix()));
     }
     match classes {
         [Some(a), Some(b)] if a != b => Ok(ltbox_patch::key_map::KeyClass::Unknown),
@@ -428,7 +428,7 @@ fn device_key_class(
 /// policy when the active slot is known or all readable signers agree.
 fn read_device_vbmeta(
     session: &mut ltbox_device::edl::EdlSession,
-    known_active: Option<&str>,
+    known_active: Option<Slot>,
     work_dir: &std::path::Path,
 ) -> std::result::Result<DeviceVbmeta, String> {
     let vbs_lun = ltbox_core::partition_lun::lun_for_partition("vbmeta_system")
@@ -471,14 +471,14 @@ fn read_device_vbmeta(
 
 /// Back up the device's active-slot `abl` (the bootloader) for later restore.
 /// Returns `(lun, backup_path)` — the LUN holds both `abl_a`/`abl_b`, and the
-/// restore later targets `abl_a` (firmware always lands on `_a`).
+/// restore later targets `abl` on the flash target slot.
 fn backup_device_abl(
     session: &mut ltbox_device::edl::EdlSession,
-    active_slot: Option<&str>,
+    active_slot: Option<Slot>,
     work_dir: &std::path::Path,
 ) -> std::result::Result<(u8, std::path::PathBuf), String> {
     let slot = confirmed_abl_slot(active_slot)?;
-    let abl_part = format!("abl{slot}");
+    let abl_part = format!("abl{}", slot.suffix());
     // Static LUN map (abl is mapped to LUN 4) with a GPT-scan fallback.
     let lun = session
         .lun_for(&abl_part)
@@ -490,10 +490,10 @@ fn backup_device_abl(
     Ok((lun, out))
 }
 
-/// Best-effort restore of the backed-up device `abl` onto `abl_<slot>` on flash error paths:
-/// once the firmware's own (Lenovo-key) abl may have been written, the original testkey abl must
-/// go back, or the device keeps a Lenovo-key bootloader under a testkey-resigned chain. Failures
-/// are logged and swallowed; the caller is already returning an error and leaves the device in EDL
+/// Best-effort restore of the backed-up device `abl` onto `abl_<slot>` on flash error paths: once the
+/// firmware's own (Lenovo-key) abl may have been written, the original testkey abl must go back,
+/// or the device keeps a Lenovo-key bootloader under a testkey-resigned chain. Failures are
+/// logged and swallowed; the caller is already returning an error and leaves the device in EDL
 /// for retry.
 fn restore_abl_best_effort(
     session: &mut ltbox_device::edl::EdlSession,
@@ -502,11 +502,44 @@ fn restore_abl_best_effort(
 ) {
     if let Some((lun, abl_img)) = abl_restore {
         live_tr!("ARB", "live_flash_abl_restore");
-        let abl_label = format!("abl{}", target_slot.suffix());
-        if let Err(error) = session.flash_partition(&abl_label, abl_img, 0, *lun) {
+        if let Err(error) = session.flash_partition(
+            &flash_target_partition("abl", target_slot),
+            abl_img,
+            0,
+            *lun,
+        ) {
             live_tr!("ARB", "err_flash_abl_restore_failed", error = error);
         }
     }
+}
+
+/// Validate the entire batch before decrypting, including on case-insensitive volumes.
+pub(super) fn xml_outputs(
+    sources: &[std::path::PathBuf],
+    dir: &std::path::Path,
+) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut seen = std::collections::HashSet::new();
+    sources
+        .iter()
+        .map(|src| {
+            let name = src.file_name().ok_or_else(|| {
+                tr_args!(
+                    "err_decrypt_file_failed",
+                    path = src.display(),
+                    error = std::io::ErrorKind::InvalidInput
+                )
+            })?;
+            let output = dir.join(name).with_extension("xml");
+            if !seen.insert(output.to_string_lossy().to_lowercase()) {
+                return Err(tr_args!(
+                    "err_decrypt_file_failed",
+                    path = output.display(),
+                    error = std::io::ErrorKind::AlreadyExists
+                ));
+            }
+            Ok(output)
+        })
+        .collect()
 }
 
 /// Decrypt every shipped rawprogram `.x` in `fw_dir` in place to a sibling `<stem>.xml` so the
@@ -536,9 +569,8 @@ fn decrypt_rawprogram_x_files(fw_dir: &std::path::Path) -> std::result::Result<u
         return Ok(0);
     }
     let mut decrypted = 0usize;
-    for src in &x_entries {
-        let stem = src.file_stem().unwrap_or_default();
-        let output = fw_dir.join(stem).with_extension("xml");
+    let outputs = xml_outputs(&x_entries, fw_dir)?;
+    for (src, output) in x_entries.iter().zip(outputs) {
         ltbox_core::crypto::decrypt_file(src, &output).map_err(|e| {
             tr_args!(
                 "err_decrypt_file_failed",
@@ -754,11 +786,6 @@ fn country_partitions_for(
 pub(crate) const COUNTRY_PARTITION_BASES: &[&str] =
     &["devinfo", "oemowninfo", "proinfo", "persist"];
 
-/// Country partitions patched field-by-field rather than by raw code match.
-pub(crate) fn is_field_only_country_partition(label: &str) -> bool {
-    matches!(label, "persist" | "proinfo")
-}
-
 /// Whether two files hold the same bytes, compared in chunks so a large
 /// partition image is never read whole.
 fn files_identical(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
@@ -781,12 +808,17 @@ fn files_identical(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<
 }
 
 /// Rewrite the device's country code over an open EDL session, in the
-/// partitions [`country_partitions_for`] selects. Best-effort per partition
-/// (logs + continues on failure). Shared by `flash_worker`'s post-flash country
-/// phase and the standalone `change_country_worker`.
+/// partitions [`country_partitions_for`] selects. Shared by `flash_worker`'s
+/// post-flash country phase and the standalone `change_country_worker`.
+///
+/// With a target, every partition is staged (dumped, backed up, detected) and
+/// patched to a file before the first write; the 4-letter target is derived
+/// from the primary (first) partition and applied to all of them. A failed
+/// stage, patch or write stops the run: later partitions are never written and
+/// are reported as missing.
 #[allow(clippy::too_many_arguments)]
-fn run_country_change(
-    session: &mut ltbox_device::edl::EdlSession,
+fn run_country_change<S: country_verify::CountrySession>(
+    session: &mut S,
     work_dir: &std::path::Path,
     critical_backup: &std::path::Path,
     backup_operation: &str,
@@ -799,13 +831,22 @@ fn run_country_change(
     ll: &LiveLabels,
     phases: Option<&PhaseReporter>,
 ) -> Result<(), String> {
-    use ltbox_patch::region::{EU_COUNTRY_CODES as EU_CODES, KNOWN_COUNTRY_CODES as KNOWN_CODES};
+    use ltbox_patch::country::{CountryLayout, Detection, detect_file, patch_file, retarget};
 
     struct CountryPartitionWork {
         label: &'static str,
         lun: u8,
         dump_path: std::path::PathBuf,
-        detected: Option<String>,
+        detected: Option<(Detection, CountryLayout)>,
+    }
+
+    /// A partition whose patched image is ready; written only once every one is.
+    struct PlannedWrite {
+        label: &'static str,
+        lun: u8,
+        patched_path: std::path::PathBuf,
+        /// False: nothing to write, the partition is confirmed as it is.
+        changed: bool,
     }
 
     let country_partitions = only_partitions
@@ -858,12 +899,19 @@ fn run_country_change(
             continue;
         }
         let detected = if target_code.is_some() {
-            match ltbox_patch::region::detect_country_code(
-                &dump_path,
-                KNOWN_CODES,
-                is_field_only_country_partition(label),
-            ) {
-                Ok(c) => c,
+            let Some(layout) = CountryLayout::for_partition(label) else {
+                let reason = ltbox_core::i18n::tr("country_reason_no_known_code");
+                live_tr!(
+                    "Country",
+                    "live_country_partition_status",
+                    label = label,
+                    reason = reason
+                );
+                country_progress.mark_failed(label, reason);
+                continue;
+            };
+            match detect_file(&dump_path, layout) {
+                Ok(found) => found.map(|detection| (detection, layout)),
                 Err(e) => {
                     let reason = tr_args!("country_reason_detect_failed", error = e);
                     live_tr!(
@@ -901,51 +949,104 @@ fn run_country_change(
     if let Some(phases) = phases {
         live!("[Country] {}", phases.marker(4));
     }
-    for work in staged {
-        let CountryPartitionWork {
-            label,
-            lun,
-            dump_path,
-            detected,
-        } = work;
-        let patched_path = work_dir.join(format!("{label}.patched.img"));
-        // Patch the country code when the partition carries one. `persist` has none (its only matches
-        // live in captured logs), so it passes through: dump + backup already happened.
-        let mut changed = false;
+    // Every `break 'run` below leaves the rest unwritten; whatever was not confirmed stays
+    // unmarked and `finish` reports it as missing.
+    'run: {
+        // A partition that failed staging has logged and marked its failure; writing the others
+        // would leave the device's country partitions disagreeing, so nothing is written.
+        if staged.len() != country_partitions.len() {
+            break 'run;
+        }
+        // One target for the whole run, from the primary partition. Without it nothing is patched.
+        let mut target = None;
         if let Some(target_code) = target_code {
-            match detected {
-                Some(ref old_code) => {
+            let Some(primary) = country_partitions.first().copied() else {
+                break 'run;
+            };
+            let Some(work) = staged.iter().find(|work| work.label == primary) else {
+                break 'run;
+            };
+            let Some((detection, _)) = &work.detected else {
+                let reason = ltbox_core::i18n::tr("country_reason_no_known_code");
+                live_tr!(
+                    "Country",
+                    "live_country_partition_status",
+                    label = primary,
+                    reason = reason
+                );
+                country_progress.mark_failed(primary, reason);
+                break 'run;
+            };
+            match retarget(detection.code, target_code) {
+                Ok(code) => target = Some(code),
+                Err(e) => {
+                    let reason = tr_args!("country_reason_patch_failed", error = e);
                     live_tr!(
                         "Country",
-                        "live_country_patch_transition",
-                        label = label,
-                        from = old_code,
-                        to = target_code
+                        "live_country_partition_status",
+                        label = primary,
+                        reason = reason
                     );
-                    match ltbox_patch::region::patch_country_code(
-                        &dump_path,
-                        &patched_path,
-                        old_code,
-                        target_code,
-                        EU_CODES,
-                        is_field_only_country_partition(label),
-                    ) {
-                        Ok(c) => changed |= c,
-                        Err(e) => {
-                            let reason = tr_args!("country_reason_patch_failed", error = e);
-                            live_tr!(
-                                "Country",
-                                "live_country_partition_status",
-                                label = label,
-                                reason = reason
-                            );
-                            country_progress.mark_failed(label, reason);
-                            continue;
+                    country_progress.mark_failed(primary, reason);
+                    break 'run;
+                }
+            }
+        }
+
+        // Patch every partition to a file first; nothing is written until all of them succeeded.
+        let mut planned = Vec::with_capacity(staged.len());
+        for work in staged {
+            let CountryPartitionWork {
+                label,
+                lun,
+                dump_path,
+                detected,
+            } = work;
+            let patched_path = work_dir.join(format!("{label}.patched.img"));
+            let mut changed = false;
+            // Whether `patched_path` already holds a country-patched copy of the dump.
+            let mut country_patched = false;
+            if let Some(target) = target {
+                match &detected {
+                    Some((detection, _)) if detection.code == target => {
+                        live_tr!(
+                            "Country",
+                            "live_country_partition_already",
+                            label = label,
+                            target = target.to_string()
+                        );
+                    }
+                    Some((detection, layout)) => {
+                        live_tr!(
+                            "Country",
+                            "live_country_patch_transition",
+                            label = label,
+                            from = detection.code.to_string(),
+                            to = target.to_string()
+                        );
+                        match patch_file(&dump_path, &patched_path, detection, target, *layout) {
+                            Ok(c) => {
+                                changed |= c;
+                                country_patched = true;
+                            }
+                            Err(e) => {
+                                let reason = tr_args!("country_reason_patch_failed", error = e);
+                                live_tr!(
+                                    "Country",
+                                    "live_country_partition_status",
+                                    label = label,
+                                    reason = reason
+                                );
+                                country_progress.mark_failed(label, reason);
+                                break 'run;
+                            }
                         }
                     }
-                }
-                None => {
-                    if label != "persist" {
+                    None if label == "persist" => {
+                        // A factory persist carries no `/ccf`: nothing to patch, a normal
+                        // pass-through (dump + backup already happened).
+                    }
+                    None => {
                         let reason = ltbox_core::i18n::tr("country_reason_no_known_code");
                         live_tr!(
                             "Country",
@@ -954,80 +1055,84 @@ fn run_country_change(
                             reason = reason
                         );
                         country_progress.mark_failed(label, reason);
-                        continue;
+                        break 'run;
                     }
-                    // persist has no country code — nothing to patch;
-                    // `changed` stays false and it is marked handled below.
                 }
             }
-        }
 
-        if flip_proinfo_channel && label == "proinfo" {
-            let channel_input = if target_code.is_some() {
-                patched_path.as_path()
-            } else {
-                dump_path.as_path()
-            };
-            match ltbox_patch::region::patch_proinfo_channel(channel_input, &patched_path) {
-                Ok(channel_changed) => {
-                    changed |= channel_changed;
-                    ltbox_core::live!(
-                        "[Country] {}",
-                        ltbox_core::i18n::tr(if channel_changed {
-                            "live_proinfo_channel_transition"
-                        } else {
-                            "live_proinfo_channel_already"
-                        })
-                    );
-                }
-                Err(e) => {
-                    let reason = tr_args!("country_reason_channel_patch_failed", error = e);
-                    live_tr!(
-                        "Country",
-                        "live_country_partition_status",
-                        label = label,
-                        reason = reason
-                    );
-                    country_progress.mark_failed(label, reason);
-                    continue;
+            if flip_proinfo_channel && label == "proinfo" {
+                let channel_input = if country_patched {
+                    patched_path.as_path()
+                } else {
+                    dump_path.as_path()
+                };
+                match ltbox_patch::region::patch_proinfo_channel(channel_input, &patched_path) {
+                    Ok(channel_changed) => {
+                        changed |= channel_changed;
+                        ltbox_core::live!(
+                            "[Country] {}",
+                            ltbox_core::i18n::tr(if channel_changed {
+                                "live_proinfo_channel_transition"
+                            } else {
+                                "live_proinfo_channel_already"
+                            })
+                        );
+                    }
+                    Err(e) => {
+                        let reason = tr_args!("country_reason_channel_patch_failed", error = e);
+                        live_tr!(
+                            "Country",
+                            "live_country_partition_status",
+                            label = label,
+                            reason = reason
+                        );
+                        country_progress.mark_failed(label, reason);
+                        break 'run;
+                    }
                 }
             }
+
+            // Unchanged is fine when the partition already holds the target, passes through
+            // (persist), or only had the channel flip checked. Anything else did nothing at all.
+            let confirmed = target.is_some() || label == "persist" || label == "proinfo";
+            if !changed && !confirmed {
+                let reason = "no replacements";
+                live_tr!(
+                    "Country",
+                    "live_country_partition_status",
+                    label = label,
+                    reason = reason
+                );
+                country_progress.mark_failed(label, reason);
+                break 'run;
+            }
+            planned.push(PlannedWrite {
+                label,
+                lun,
+                patched_path,
+                changed,
+            });
         }
 
-        if changed {
+        // Write phase, in partition order. A failed write or read-back stops the later ones.
+        for write in planned {
+            if !write.changed {
+                country_progress.mark_flashed(write.label);
+                continue;
+            }
             if let Some(phases) = phases {
                 phases.mark_writes_started();
             }
-            country_verify::flash_and_verify_country(
+            if !country_verify::flash_and_verify_country(
                 session,
-                label,
-                lun,
-                &patched_path,
-                &work_dir.join(format!("{label}.verify.img")),
+                write.label,
+                write.lun,
+                &write.patched_path,
+                &work_dir.join(format!("{}.verify.img", write.label)),
                 &mut country_progress,
-            );
-        } else if target_code.is_some_and(|target| detected.as_deref() == Some(target)) {
-            live_tr!(
-                "Country",
-                "live_country_partition_already",
-                label = label,
-                target = target_code.unwrap_or_default()
-            );
-            country_progress.mark_flashed(label);
-        } else if target_code.is_none() && flip_proinfo_channel && label == "proinfo" {
-            country_progress.mark_flashed(label);
-        } else if label == "persist" {
-            // persist carries no country code; treat it as handled so the run still resets to system.
-            country_progress.mark_flashed(label);
-        } else {
-            let reason = "no replacements";
-            live_tr!(
-                "Country",
-                "live_country_partition_status",
-                label = label,
-                reason = reason
-            );
-            country_progress.mark_failed(label, reason);
+            ) {
+                break 'run;
+            }
         }
     }
     // Aggregate per-partition outcome; the caller decides severity (post-flash: warn and still
@@ -1055,6 +1160,30 @@ pub(crate) use simple::simple_flash_worker;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn xml_outputs_replace_only_the_last_extension() {
+        use std::path::Path;
+        let dir = Path::new("out");
+        let inputs = ["rawprogram0.one.x", "rawprogram0.two.x", "rawprogram0.x"].map(Into::into);
+        assert_eq!(
+            super::xml_outputs(&inputs, dir).unwrap(),
+            [
+                "rawprogram0.one.xml",
+                "rawprogram0.two.xml",
+                "rawprogram0.xml"
+            ]
+            .map(|name| dir.join(name))
+        );
+    }
+
+    #[test]
+    fn xml_outputs_reject_collisions() {
+        for second in ["rawprogram0.X", "RAWPROGRAM0.x"] {
+            let inputs = ["rawprogram0.x", second].map(Into::into);
+            assert!(super::xml_outputs(&inputs, std::path::Path::new("out")).is_err());
+        }
+    }
+
     /// The session exit travels with the error, so rewording the message cannot change whether the
     /// device stays in EDL.
     #[test]
@@ -1109,6 +1238,223 @@ mod tests {
         assert_eq!(model(&unknown, None, true), Ok(""));
         assert_eq!(model(&[], None, true), Ok(""));
         assert!(super::capabilities("").rollback.is_protected());
+    }
+
+    /// A device whose partitions are in-memory images: a dump hands out the current bytes, a flash
+    /// replaces them (unless that label is scripted to fail) and is recorded.
+    struct CountryDevice {
+        images: std::collections::HashMap<&'static str, Vec<u8>>,
+        failing_flash: Option<&'static str>,
+        failing_dump: Option<&'static str>,
+        flashed: Vec<(String, Vec<u8>)>,
+    }
+
+    impl super::country_verify::CountrySession for CountryDevice {
+        fn flash_partition(
+            &mut self,
+            label: &str,
+            path: &std::path::Path,
+            _slot: u8,
+            _lun: u8,
+        ) -> Result<(), String> {
+            if self.failing_flash == Some(label) {
+                return Err("write rejected".into());
+            }
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let key = *self.images.keys().find(|k| **k == label).unwrap();
+            self.images.insert(key, bytes.clone());
+            self.flashed.push((label.to_string(), bytes));
+            Ok(())
+        }
+
+        fn dump_partition(
+            &mut self,
+            label: &str,
+            path: &std::path::Path,
+            _slot: u8,
+            _lun: u8,
+        ) -> Result<(), String> {
+            if self.failing_dump == Some(label) {
+                return Err("read rejected".into());
+            }
+            let image = self.images.get(label).ok_or("no such partition")?;
+            std::fs::write(path, image).map_err(|e| e.to_string())
+        }
+    }
+
+    const OEMOWNINFO_FIELD: usize = 0xE4;
+
+    fn oemowninfo_with(code: Option<&[u8; 4]>) -> Vec<u8> {
+        let mut image = vec![0u8; 1 << 20];
+        if let Some(code) = code {
+            image[OEMOWNINFO_FIELD..OEMOWNINFO_FIELD + 4].copy_from_slice(code);
+        }
+        image
+    }
+
+    fn persist_image(gz: &[u8]) -> Vec<u8> {
+        use std::io::Read;
+        let mut out = Vec::new();
+        flate2::read::GzDecoder::new(gz)
+            .read_to_end(&mut out)
+            .unwrap();
+        out
+    }
+
+    fn persist_with_ccf() -> Vec<u8> {
+        persist_image(include_bytes!(
+            "../../../../ltbox-patch/tests/data/ext4_ccf_cnix_32bit.img.gz"
+        ))
+    }
+
+    fn persist_without_ccf() -> Vec<u8> {
+        persist_image(include_bytes!(
+            "../../../../ltbox-patch/tests/data/ext4_no_ccf.img.gz"
+        ))
+    }
+
+    /// Run the country step for `oemowninfo` + `persist` against a scripted device.
+    fn run_country(
+        target: &str,
+        oemowninfo: Vec<u8>,
+        persist: Vec<u8>,
+        failing_flash: Option<&'static str>,
+    ) -> (CountryDevice, Result<(), String>) {
+        run_country_failing(target, oemowninfo, persist, failing_flash, None)
+    }
+
+    fn run_country_failing(
+        target: &str,
+        oemowninfo: Vec<u8>,
+        persist: Vec<u8>,
+        failing_flash: Option<&'static str>,
+        failing_dump: Option<&'static str>,
+    ) -> (CountryDevice, Result<(), String>) {
+        // The assertions read partition names out of the translated error.
+        crate::translations::install_core_translator(crate::Language::En);
+        let work = tempfile::tempdir().unwrap();
+        let backup = tempfile::tempdir().unwrap();
+        let mut device = CountryDevice {
+            images: [("oemowninfo", oemowninfo), ("persist", persist)].into(),
+            failing_flash,
+            failing_dump,
+            flashed: Vec::new(),
+        };
+        let ll = super::LiveLabels::new(|key| key.to_owned());
+        let (outcome, _log) = ltbox_core::live_sink::capture(|| {
+            super::run_country_change(
+                &mut device,
+                work.path(),
+                backup.path(),
+                "test",
+                None,
+                "TB323FU",
+                None,
+                Some(target),
+                false,
+                Some(&["oemowninfo", "persist"]),
+                &ll,
+                None,
+            )
+        });
+        (device, outcome)
+    }
+
+    fn flashed<'a>(device: &'a CountryDevice, label: &str) -> &'a [u8] {
+        &device
+            .flashed
+            .iter()
+            .find(|(l, _)| l == label)
+            .unwrap_or_else(|| panic!("{label} was not flashed"))
+            .1
+    }
+
+    #[test]
+    fn country_change_writes_one_target_to_every_partition() {
+        use ltbox_patch::country::{CountryLayout, detect};
+        let (device, outcome) = run_country(
+            "AU",
+            oemowninfo_with(Some(b"CNIX")),
+            persist_with_ccf(),
+            None,
+        );
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(device.flashed.len(), 2);
+        let oemowninfo = flashed(&device, "oemowninfo");
+        assert_eq!(&oemowninfo[OEMOWNINFO_FIELD..OEMOWNINFO_FIELD + 4], b"AUIX");
+        let persist = detect(
+            flashed(&device, "persist"),
+            CountryLayout::for_partition("persist").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(persist.code.as_str(), "AUIX");
+        assert_eq!(persist.offsets, vec![0x8000]);
+    }
+
+    #[test]
+    fn country_change_writes_nothing_when_a_partition_cannot_be_patched() {
+        let (device, outcome) = run_country("AU", oemowninfo_with(None), persist_with_ccf(), None);
+        assert!(device.flashed.is_empty());
+        let error = outcome.unwrap_err();
+        assert!(error.contains("persist"), "{error}");
+    }
+
+    #[test]
+    fn country_change_writes_nothing_when_a_later_partition_cannot_be_read() {
+        let (device, outcome) = run_country_failing(
+            "AU",
+            oemowninfo_with(Some(b"CNIX")),
+            persist_with_ccf(),
+            None,
+            Some("persist"),
+        );
+        assert!(device.flashed.is_empty());
+        let error = outcome.unwrap_err();
+        assert!(error.contains("persist"), "{error}");
+        assert!(error.contains("oemowninfo"), "{error}");
+    }
+
+    #[test]
+    fn country_change_passes_a_persist_without_ccf_through() {
+        let (device, outcome) = run_country(
+            "AU",
+            oemowninfo_with(Some(b"CNIX")),
+            persist_without_ccf(),
+            None,
+        );
+        assert_eq!(outcome, Ok(()));
+        assert_eq!(device.flashed.len(), 1);
+        assert_eq!(
+            &flashed(&device, "oemowninfo")[OEMOWNINFO_FIELD..OEMOWNINFO_FIELD + 4],
+            b"AUIX"
+        );
+    }
+
+    #[test]
+    fn country_change_stops_after_a_failed_write() {
+        let (device, outcome) = run_country(
+            "AU",
+            oemowninfo_with(Some(b"CNIX")),
+            persist_with_ccf(),
+            Some("oemowninfo"),
+        );
+        assert!(device.flashed.is_empty());
+        let error = outcome.unwrap_err();
+        assert!(error.contains("oemowninfo"), "{error}");
+        assert!(error.contains("persist"), "{error}");
+    }
+
+    #[test]
+    fn country_change_to_the_current_country_writes_nothing() {
+        let (device, outcome) = run_country(
+            "CN",
+            oemowninfo_with(Some(b"CNIX")),
+            persist_with_ccf(),
+            None,
+        );
+        assert_eq!(outcome, Ok(()));
+        assert!(device.flashed.is_empty());
     }
 
     #[test]
@@ -1227,9 +1573,10 @@ mod tests {
 
     #[test]
     fn abl_backup_requires_direct_slot_evidence_even_when_metadata_is_readable() {
+        use super::Slot;
         use ltbox_patch::key_map::KeyClass::{Lenovo, Testkey, Unknown};
         assert!(super::confirmed_abl_slot(None).is_err());
-        assert!(super::confirmed_abl_slot(Some("?")).is_err());
+        assert_eq!(Slot::from_suffix("?"), None);
         let classes = [Some(Lenovo), Some(Testkey)];
         assert_eq!(super::device_key_class(None, classes), Ok(Unknown));
         assert_eq!(
@@ -1238,10 +1585,16 @@ mod tests {
         );
         assert_eq!(super::device_key_class(None, [Some(Lenovo); 2]), Ok(Lenovo));
         for (slot, class) in [("_a", Lenovo), ("_b", Testkey)] {
-            assert_eq!(super::confirmed_abl_slot(Some(slot)), Ok(slot));
-            assert_eq!(super::device_key_class(Some(slot), classes), Ok(class));
+            assert_eq!(
+                super::confirmed_abl_slot(Slot::from_suffix(slot)).map(Slot::suffix),
+                Ok(slot)
+            );
+            assert_eq!(
+                super::device_key_class(Slot::from_suffix(slot), classes),
+                Ok(class)
+            );
         }
-        assert!(super::device_key_class(Some("_b"), [Some(Lenovo), None]).is_err());
+        assert!(super::device_key_class(Slot::from_suffix("_b"), [Some(Lenovo), None]).is_err());
     }
 
     #[test]
@@ -1265,7 +1618,7 @@ mod tests {
     }
 
     #[test]
-    fn manual_floors_preserve_each_known_stored_minimum() {
+    fn device_floors_use_fastboot_when_present_else_image_floor() {
         use ltbox_patch::rollback::{FastbootRollbackFloors, RollbackIndices};
         let fastboot = Some(FastbootRollbackFloors {
             boot_location: 3,
@@ -1273,23 +1626,39 @@ mod tests {
             vbmeta_system_location: 2,
             vbmeta_system_index: 20,
         });
+        let fastboot_floors = Some(RollbackIndices {
+            boot: 100,
+            vbmeta_system: 20,
+        });
         assert_eq!(
-            super::manual_device_floors(None, fastboot),
-            Some(RollbackIndices {
-                boot: 100,
-                vbmeta_system: 20
-            })
+            super::device_rollback_floors(None, fastboot),
+            fastboot_floors
+        );
+        // Fastboot wins when the device images are lower.
+        assert_eq!(
+            super::device_rollback_floors(Some((90, 10)), fastboot),
+            fastboot_floors
+        );
+        // Fastboot wins when the device images are higher: no per-location max.
+        assert_eq!(
+            super::device_rollback_floors(Some((130, 40)), fastboot),
+            fastboot_floors
+        );
+        // Mixed: still no max.
+        assert_eq!(
+            super::device_rollback_floors(Some((90, 30)), fastboot),
+            fastboot_floors
         );
         assert_eq!(
-            super::manual_device_floors(Some((90, 30)), fastboot),
+            super::device_rollback_floors(Some((90, 30)), None),
             Some(RollbackIndices {
-                boot: 100,
+                boot: 90,
                 vbmeta_system: 30
             })
         );
-        assert_eq!(super::manual_device_floors(None, None), None);
+        assert_eq!(super::device_rollback_floors(None, None), None);
         assert_eq!(
-            super::manual_device_floors(Some((0, 0)), None),
+            super::device_rollback_floors(Some((0, 0)), None),
             Some(RollbackIndices {
                 boot: 0,
                 vbmeta_system: 0

@@ -152,6 +152,7 @@ impl RebootTarget {
 pub(crate) enum AdvAction {
     RegionConvert,
     ImageInfo,
+    AblAnalysis,
     PatchDevinfo,
     DetectArb,
     PatchArb,
@@ -194,6 +195,7 @@ impl AdvAction {
         match self {
             Self::RegionConvert => "adv_region_convert",
             Self::ImageInfo => "adv_image_info",
+            Self::AblAnalysis => "adv_abl_analysis",
             Self::PatchDevinfo => "adv_patch_devinfo",
             Self::DetectArb => "adv_detect_arb",
             Self::PatchArb => "adv_patch_arb",
@@ -211,6 +213,7 @@ impl AdvAction {
         match self {
             Self::RegionConvert => "adv_region_convert_desc",
             Self::ImageInfo => "adv_image_info_desc",
+            Self::AblAnalysis => "adv_abl_analysis_desc",
             Self::PatchDevinfo => "adv_patch_devinfo_desc",
             Self::DetectArb => "adv_detect_arb_desc",
             Self::PatchArb => "adv_patch_arb_desc",
@@ -229,6 +232,7 @@ impl AdvAction {
         match self {
             Self::RegionConvert => "adv_src_region_convert",
             Self::ImageInfo => "adv_src_image_info",
+            Self::AblAnalysis => "adv_src_abl_analysis",
             Self::PatchDevinfo => "adv_src_patch_devinfo",
             Self::DetectArb => "adv_src_detect_arb",
             Self::PatchArb => "adv_src_patch_arb_folder",
@@ -254,6 +258,7 @@ impl AdvAction {
         match self {
             Self::RegionConvert => "adv_src_title_region_convert",
             Self::ImageInfo => "adv_src_title_image_info",
+            Self::AblAnalysis => "adv_src_title_abl_analysis",
             Self::RebuildVbmeta => "adv_src_title_rebuild_vbmeta",
             Self::ConvertXml => "adv_src_title_convert_xml",
             Self::PatchArb | Self::SimpleFlash => "flash_folder_title",
@@ -272,6 +277,7 @@ impl AdvAction {
         match self {
             Self::RegionConvert => "region_convert",
             Self::ImageInfo => "image_info",
+            Self::AblAnalysis => "abl_analysis",
             Self::PatchDevinfo => "patch_devinfo",
             Self::DetectArb => "detect_arb",
             Self::PatchArb => "rb",
@@ -374,6 +380,7 @@ pub(crate) const ADV_SECTIONS: &[AdvSection] = &[
         title_key: "adv_section_rollback",
         items: &[
             AdvAction::ImageInfo,
+            AdvAction::AblAnalysis,
             AdvAction::DetectArb,
             AdvAction::PatchArb,
             AdvAction::RebuildVbmeta,

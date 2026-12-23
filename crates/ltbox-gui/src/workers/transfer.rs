@@ -137,22 +137,54 @@ pub(crate) fn preflight_flash_part_sources(rows: &[FlashPartRow]) -> Result<(), 
 }
 
 /// Preflight every selected physical-flash `(lun, path)` pair before any
-/// device write. Missing images fail the whole operation.
+/// device write: each image must exist, be a regular file, be readable and be
+/// non-empty. Every failing pair is reported; none passes silently.
 pub(crate) fn preflight_flash_phys_sources(pairs: &[(u8, String)]) -> Result<(), String> {
-    let mut missing = Vec::new();
+    let mut problems = Vec::new();
     for (lun, path) in pairs {
-        if !std::path::Path::new(path).is_file() {
-            missing.push(format!(
+        let p = std::path::Path::new(path);
+        if !p.is_file() {
+            problems.push(format!(
                 "LUN {lun}: {}",
                 tr_args!("err_path_missing", path = path)
             ));
+            continue;
+        }
+        match phys_image_probe(p) {
+            Ok(0) => problems.push(tr_args!(
+                "err_flash_phys_write_failed",
+                lun = lun,
+                error = format!("image is empty: {path}")
+            )),
+            Ok(_) => {}
+            Err(e) => problems.push(tr_args!(
+                "err_flash_phys_write_failed",
+                lun = lun,
+                error = format!("cannot read image {path}: {e}")
+            )),
         }
     }
-    if missing.is_empty() {
+    if problems.is_empty() {
         Ok(())
     } else {
-        Err(missing.join("; "))
+        Err(problems.join("; "))
     }
+}
+
+/// Open `path`, read up to one byte and return the file length.
+fn phys_image_probe(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut first = [0u8; 1];
+    let read = file.read(&mut first)?;
+    if meta.len() != 0 && read == 0 {
+        return Err(std::io::Error::other("file read returned no data"));
+    }
+    Ok(meta.len())
 }
 
 /// Surface dump failures to the UI. Critical partition failures take
@@ -571,9 +603,6 @@ pub(crate) fn dump_physical_execute(
     phases: PhaseReporter,
 ) -> Result<(), String> {
     ltbox_core::live!("[DumpPhys] {}", phases.marker(1));
-    if ensure_edl(conn, "DumpPhys").is_err() {
-        return Err(ltbox_core::i18n::tr("err_edl_transition_failed"));
-    }
     let out_dir = std::path::PathBuf::from(&output_folder);
     if let Err(e) = std::fs::create_dir_all(&out_dir) {
         let msg = tr_args!("live_dump_phys_create_output_failed", error = e.to_string());
@@ -581,10 +610,16 @@ pub(crate) fn dump_physical_execute(
         return Err(msg);
     }
 
+    let loader = std::path::PathBuf::from(&loader_path);
+    super::edl_transition::preflight_loader(&loader).inspect_err(|msg| {
+        ltbox_core::live!("[DumpPhys] {msg}");
+    })?;
+    if ensure_edl(conn, "DumpPhys").is_err() {
+        return Err(ltbox_core::i18n::tr("err_edl_transition_failed"));
+    }
     ltbox_core::live!("[DumpPhys] {}", phases.marker(2));
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let loader = std::path::PathBuf::from(&loader_path);
-    let mut session = match ltbox_device::edl::EdlSession::open(&loader) {
+    let session = match ltbox_device::edl::EdlSession::open(&loader) {
         Ok(s) => s,
         Err(e) => {
             let detail = super::edl_transition::edl_error_detail(&e);
@@ -594,6 +629,11 @@ pub(crate) fn dump_physical_execute(
         }
     };
 
+    let mut guard = super::edl_transition::AbortGuard::new(session, |session| {
+        if conn != ConnectionStatus::Edl {
+            session.reset_tolerant();
+        }
+    });
     ltbox_core::live!("[DumpPhys] {}", phases.marker(3));
     let mut failure_msgs: Vec<String> = Vec::new();
     for lun in &luns {
@@ -604,7 +644,7 @@ pub(crate) fn dump_physical_execute(
             lun = lun.to_string(),
             path = out_path.display().to_string()
         );
-        if let Err(e) = session.dump_physical_storage(*lun, &out_path) {
+        if let Err(e) = guard.transport.dump_physical_storage(*lun, &out_path) {
             let msg = tr_args!(
                 "live_dump_phys_lun_failed",
                 lun = lun.to_string(),
@@ -624,7 +664,8 @@ pub(crate) fn dump_physical_execute(
     std::thread::sleep(EDL_POST_DUMP_STABILIZE);
     ltbox_core::live!("[DumpPhys] {}", phases.marker(5));
     live_tr!("DumpPhys", "live_resetting_system");
-    session.reset_tolerant();
+    guard.transport.reset_tolerant();
+    guard.disarm();
     if !failure_msgs.is_empty() {
         let err = failure_msgs.join("; ");
         ltbox_core::live!("[DumpPhys] {err}");
@@ -668,6 +709,34 @@ pub(crate) fn flash_physical_execute(
             return Err(tr_args!("err_edl_session_open_failed", error = detail));
         }
     };
+
+    // Capacity of every selected LUN is checked before the first write, so a
+    // late LUN cannot fail after earlier LUNs were already programmed.
+    {
+        let images: Vec<(u8, &std::path::Path)> = pairs
+            .iter()
+            .map(|(lun, path)| (*lun, std::path::Path::new(path)))
+            .collect();
+        if let Err(e) = session.preflight_physical_flash(&images) {
+            // Nothing was written yet: name every selected LUN.
+            let luns = pairs
+                .iter()
+                .map(|(lun, _)| lun.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            live_tr!(
+                "FlashPhys",
+                "live_flashphys_lun_failed",
+                lun = luns.as_str(),
+                error = e.to_string()
+            );
+            return Err(tr_args!(
+                "err_flash_phys_write_failed",
+                lun = luns.as_str(),
+                error = e.to_string()
+            ));
+        }
+    }
 
     ltbox_core::live!("[FlashPhys] {}", phases.marker(3));
     for (lun, path) in &pairs {
@@ -796,6 +865,65 @@ mod tests {
         let err = preflight_flash_phys_sources(&pairs)
             .expect_err("directory must not pass as a physical image");
         assert!(err.contains("LUN 0"), "err={err}");
+    }
+
+    #[test]
+    fn preflight_flash_phys_sources_names_lun1_for_bad_second_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("lun0.img");
+        std::fs::write(&good, [1u8; 16]).unwrap();
+        let good = good.to_string_lossy().into_owned();
+
+        // Empty second image.
+        let empty = dir.path().join("lun1.img");
+        std::fs::write(&empty, []).unwrap();
+        let err = preflight_flash_phys_sources(&[
+            (0u8, good.clone()),
+            (1u8, empty.to_string_lossy().into_owned()),
+        ])
+        .expect_err("empty image must fail");
+        assert!(err.contains("LUN 1") && !err.contains("LUN 0"), "err={err}");
+
+        // Directory as second image.
+        let err = preflight_flash_phys_sources(&[
+            (0u8, good.clone()),
+            (1u8, dir.path().to_string_lossy().into_owned()),
+        ])
+        .expect_err("directory must fail");
+        assert!(err.contains("LUN 1") && !err.contains("LUN 0"), "err={err}");
+
+        // Missing second image.
+        let err = preflight_flash_phys_sources(&[
+            (0u8, good.clone()),
+            (
+                1u8,
+                dir.path().join("nope.img").to_string_lossy().into_owned(),
+            ),
+        ])
+        .expect_err("missing image must fail");
+        assert!(err.contains("LUN 1") && !err.contains("LUN 0"), "err={err}");
+
+        // Both fine.
+        let ok = dir.path().join("lun1ok.img");
+        std::fs::write(&ok, [2u8; 8]).unwrap();
+        preflight_flash_phys_sources(&[(0u8, good), (1u8, ok.to_string_lossy().into_owned())])
+            .expect("valid pairs pass");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preflight_flash_phys_sources_rejects_unreadable_second_image() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("lun1.img");
+        std::fs::write(&locked, [1u8; 8]).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::File::open(&locked).is_ok() {
+            return; // running as root: permissions do not apply
+        }
+        let err = preflight_flash_phys_sources(&[(1u8, locked.to_string_lossy().into_owned())])
+            .expect_err("unreadable image must fail");
+        assert!(err.contains("LUN 1"), "err={err}");
     }
 
     #[test]

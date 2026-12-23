@@ -9,6 +9,7 @@ impl App {
             && !self.operation.is_running()
             && !self.konabess_in_progress()
         {
+            self.bump_picker_epoch();
             self.konabess.reset();
         }
         self.current_view = v;
@@ -16,10 +17,12 @@ impl App {
         // state and picks (and never kicks a running flash back to step 0).
         let busy = self.operation.is_running();
         if v == View::Root && !busy && !self.root.is_in_exec() && !self.root.is_on_confirm_step() {
+            self.bump_picker_epoch();
             self.root.reset();
         }
         if v == View::Flash && !busy && !self.flash.is_in_exec() && !self.flash.is_on_confirm_step()
         {
+            self.bump_picker_epoch();
             self.flash.reset();
             // Fresh entry clears any in-flight region lookup. Normal models stay on
             // the region choices; only the PRC-only SKU and the demo setup skip them.
@@ -32,6 +35,7 @@ impl App {
             && !self.sysupdate.is_in_exec()
             && !self.sysupdate.is_on_confirm_step()
         {
+            self.bump_picker_epoch();
             self.sysupdate.reset();
         }
         if v == View::Unroot
@@ -39,6 +43,7 @@ impl App {
             && !self.unroot.is_in_exec()
             && !self.unroot.is_on_confirm_step()
         {
+            self.bump_picker_epoch();
             self.unroot.reset();
         }
         if v == View::KonaBess
@@ -49,6 +54,7 @@ impl App {
             )
             && !self.konabess_in_progress()
         {
+            self.bump_picker_epoch();
             self.konabess.reset();
             self.apply_remembered_loader_to_konabess();
         }
@@ -57,7 +63,10 @@ impl App {
         // Advanced view: reset every sub-wizard and the generic wizard's action and
         // file on entry so a sidebar bounce doesn't reopen one with a stale path.
         if v == View::Advanced && !busy && !self.advanced_in_progress() {
-            self.advanced_wizard_open = AdvancedWizardOpen::None;
+            self.set_advanced_wizard_open(AdvancedWizardOpen::None);
+            if self.adv_wizard.action.is_some() {
+                self.bump_picker_epoch();
+            }
             self.adv_wizard = AdvWizard::default();
             self.flash_parts = FlashPartsWizard::default();
             self.dump_parts = DumpPartsWizard::default();
@@ -89,18 +98,46 @@ impl App {
         {
             return self.update(Message::FlashParts(FlashPartsMsg::FlashPartsClose));
         }
+        self.bump_picker_epoch();
         match self.current_view {
             View::Root => self.root.reset(),
             View::Flash => self.flash.reset(),
             View::SystemUpdate => self.sysupdate.reset(),
             View::Unroot => self.unroot.reset(),
             View::KonaBess => {
+                // A prepared inspection left the device in EDL: Start over
+                // releases it through the cancel worker, as Cancel does. A
+                // cancel already in flight finishes the cleanup itself.
+                let demo = {
+                    #[cfg(feature = "demo")]
+                    {
+                        demo::is_active(self)
+                    }
+                    #[cfg(not(feature = "demo"))]
+                    {
+                        false
+                    }
+                };
+                if self.konabess.prepared.is_some()
+                    && matches!(
+                        self.konabess.step,
+                        KonaBessStep::Table | KonaBessStep::Confirm
+                    )
+                    && !demo
+                {
+                    self.error_msg = None;
+                    self.operation_error = None;
+                    if self.operation.is_running() {
+                        return Task::none();
+                    }
+                    return self.cancel_konabess_inspection();
+                }
                 self.konabess.reset();
                 self.apply_remembered_loader_to_konabess();
             }
             View::Advanced => {
                 // Return to the Advanced grid, not step 0 of the open sub-flow.
-                self.advanced_wizard_open = AdvancedWizardOpen::None;
+                self.set_advanced_wizard_open(AdvancedWizardOpen::None);
                 self.flash_parts.reset();
                 self.dump_parts.reset();
                 self.dump_phys.reset();
